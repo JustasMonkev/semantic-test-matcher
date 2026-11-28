@@ -164,6 +164,8 @@ that a test covers the change. Empty arrays mean there are no reportable example
 other signals can still select the test. In multi-source output, the merged result explains its
 highest-scoring change; `changes` retains the explanations for each source.
 
+When you pass a `git format-patch --stdout` file to `--diff-file`, the matcher uses the Git patch, not the commit message or notes.
+
 A deleted file can still be matched: pass a `--diff-file` that contains its deletion. Every path a `--diff-file` changes must stay inside its diff root (`--diff-root`, else the Git root); a diff that names a file outside it is rejected. Candidate files larger than 1 MB are skipped with a warning. In text output, a `Why:` line explains fallback selections, such as widening coverage when neither the model nor the structural score is confident.
 
 How matching works:

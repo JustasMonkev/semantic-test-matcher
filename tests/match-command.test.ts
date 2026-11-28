@@ -809,20 +809,33 @@ describe('match command rankers', () => {
 
         it('ignores example patches quoted in a git format-patch commit message', async () => {
             await fs.appendFile('src/price.ts', '\nexport const discountRate = 0.2;\n');
+            await fs.writeFile('src/prices.ts', 'export const fees = 0.5;');
+            await execFileAsync('git', ['add', 'src/prices.ts']);
             const message = [
                 'Reduce the discount', '', 'Example we declined:',
                 '@@ -1 +1 @@', '-previous behavior', '+reconnects after a timeout',
+                '', '---', ' src/absent.ts | 2 +-', ' 1 file changed, 1 insertion(+), 1 deletion(-)', '',
                 'diff --git a/src/absent.ts b/src/absent.ts',
                 '--- a/src/absent.ts', '+++ b/src/absent.ts', '@@ -1 +1 @@', '-old', '+new',
             ].join('\n');
             await execFileAsync('git', ['-c', 'user.name=RBT test', '-c', 'user.email=test@example.com',
                 '-c', 'commit.gpgsign=false', 'commit', '-am', message]);
+            await execFileAsync('git', ['-c', 'user.name=RBT test', '-c', 'user.email=test@example.com',
+                '-c', 'commit.gpgsign=false', 'notes', 'add', '-m', 'Review note outside the actual diff']);
             const bare = await execFileAsync('git', ['diff', 'HEAD^', 'HEAD']);
-            const mail = await execFileAsync('git', ['format-patch', '-1', '--stdout']);
-            await fs.writeFile('bare.diff', bare.stdout);
-            await fs.writeFile('mail.diff', mail.stdout);
             const flags = ['--ranker', 'heuristics', '--json', '--diff-file'];
-            assert.deepEqual((await runCli(...flags, 'mail.diff')).lines, (await runCli(...flags, 'bare.diff')).lines);
+            await fs.writeFile('bare.diff', bare.stdout);
+            const expected = (await runCli(...flags, 'bare.diff')).lines;
+            for (const args of [
+                ['format-patch', '-1', '--stdout'],
+                ['format-patch', '-1', '--stdout', '--no-stat'],
+                ['format-patch', '-1', '--stdout', '--notes'],
+                ['show', '--format=email'],
+            ]) {
+                const mail = await execFileAsync('git', args);
+                await fs.writeFile('mail.diff', mail.stdout);
+                assert.deepEqual((await runCli(...flags, 'mail.diff')).lines, expected, args.join(' '));
+            }
         });
 
         it('detects changes without file arguments and keeps JSON and paths-only non-interactive', async () => {

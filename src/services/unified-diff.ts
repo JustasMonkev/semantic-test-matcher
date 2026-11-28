@@ -44,11 +44,24 @@ export function stripFormatPatchPreambles(diffText: string): string {
     if (!diffText.startsWith('From ')) return diffText;
     const messages = diffText.split(/^From (?:[0-9a-f]{40}|[0-9a-f]{64}) Mon Sep 17 00:00:00 2001\r?\n/gm);
     if (messages[0] !== '') return diffText;
-    return messages.slice(1).map(message => {
-        // Git separates its message from the diffstat with "---". The body can itself quote a patch.
-        const boundary = /^---\r?\n(?: [^\n]*\n)*\r?\n(?=diff --git )/m.exec(message);
-        return boundary ? message.slice(boundary.index + boundary[0].length) : message;
-    }).join('\n');
+    return messages.slice(1).map(formatPatchBody).join('\n');
+}
+
+function formatPatchBody(message: string): string {
+    const lines = message.split(/\r?\n/);
+    let firstSection = -1;
+    let binarySection = false;
+    for (const [index, line] of lines.entries()) {
+        if (line.startsWith(GIT_DIFF_LINE_PREFIX)) {
+            const afterDiffstat = /^ [1-9]\d* files? changed\b/.test(lines[index - 2] ?? '');
+            if (firstSection === -1 || (lines[index - 1] === '' && (!binarySection || afterDiffstat))) {
+                firstSection = index;
+            }
+            binarySection = false;
+        }
+        if (line === 'GIT binary patch') binarySection = true;
+    }
+    return firstSection === -1 ? '' : lines.slice(firstSection).join('\n');
 }
 
 const GIT_ESCAPE_BYTES: Record<string, number> = {
@@ -322,8 +335,8 @@ function readRenameOrCopyLine(line: string, section: FileSection): void {
     section.gitPrefixes = applyGitPathMetadata(section.prefixedGitPaths, section.unprefixedPaths, section.gitPrefixes);
 }
 
-function isFileHeader(line: string): boolean {
-    return line.startsWith('--- ') || line.startsWith('+++ ');
+function hasFileHeaderPair(lines: readonly string[], index: number): boolean {
+    return lines[index].startsWith('--- ') && (lines[index + 1]?.startsWith('+++ ') ?? false);
 }
 
 function readFileHeaderPath(line: string): string {
@@ -444,9 +457,10 @@ export function collectChangedLines(
     let hunk: HunkCounts | undefined;
     const lines = diffText.split(/\r?\n/);
     // Raw snippets have no headers. In a structured patch, leading prose is not part of any hunk.
-    const firstHeader = lines.findIndex(line =>
-        line.startsWith(GIT_DIFF_LINE_PREFIX) || isFileHeader(line) || HUNK_HEADER_PATTERN.test(line)
+    const firstHeader = lines.findIndex((line, index) =>
+        line.startsWith(GIT_DIFF_LINE_PREFIX) || HUNK_HEADER_PATTERN.test(line) || hasFileHeaderPair(lines, index)
     );
+    let newFileHeaderIndex = -1;
     let hunklessChange: { metadataLines: string[]; pathWhoseImportsBreak?: string } | undefined;
     const recordHunklessChange = () => {
         if (hunklessChange) {
@@ -482,11 +496,13 @@ export function collectChangedLines(
             hunklessChange = { metadataLines: [line] };
             continue;
         }
-        if (!hunk && isFileHeader(line)) {
+        if (!hunk && (index === newFileHeaderIndex || hasFileHeaderPair(lines, index))) {
             hunklessChange = undefined;
             fileMatches = readFileHeaderAndMatchTarget(line, section, target, fileMatches);
-            if (line.startsWith('+++ ')) {
+            if (index === newFileHeaderIndex) {
                 section = emptyFileSection();
+            } else {
+                newFileHeaderIndex = index + 1;
             }
             continue;
         }
@@ -569,9 +585,10 @@ function scanDiffFiles(diffText: string, basePath: string, fallbackBase?: string
             }
         }
     };
-    let oldPath = '';
+    const lines = diffText.split(/\r?\n/);
     let hunk: HunkCounts = { oldLines: 0, newLines: 0 };
-    for (const line of diffText.split(/\r?\n/)) {
+    for (let index = 0; index < lines.length; index++) {
+        const line = lines[index];
         const insideHunkBody = hunk.oldLines > 0 || hunk.newLines > 0;
         if (insideHunkBody) {
             if (line.startsWith('-')) {
@@ -604,16 +621,9 @@ function scanDiffFiles(diffText: string, basePath: string, fallbackBase?: string
         headerlessContentChanged ||= CONTENT_CHANGE_WITHOUT_HUNKS.test(line);
         deleted ||= line.startsWith(DELETED_FILE_PREFIX);
         modeChanged ||= line.startsWith('old mode ');
-        if (!isFileHeader(line)) {
-            continue;
-        }
-        const isNewFileHeader = line.startsWith('+++ ');
-        const prefix = section.gitPrefixes?.[isNewFileHeader ? 1 : 0];
-        const diffPath = stripGitPrefix(readFileHeaderPath(line), prefix, section, basePath, () => false, fallbackBase);
-        if (!isNewFileHeader) {
-            oldPath = diffPath;
-            continue;
-        }
+        if (!hasFileHeaderPair(lines, index)) continue;
+        const oldPath = stripGitPrefix(readFileHeaderPath(line), section.gitPrefixes?.[0], section, basePath, () => false, fallbackBase);
+        const diffPath = stripGitPrefix(readFileHeaderPath(lines[++index]), section.gitPrefixes?.[1], section, basePath, () => false, fallbackBase);
         const isPlainDiff = section.gitDiffLine === undefined;
         const headerBase = isPlainDiff ? fallbackBase ?? basePath : basePath;
         const changedPath = isPlainDiff

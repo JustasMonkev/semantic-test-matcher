@@ -15,6 +15,8 @@ describe('buildDocumentProfile', () => {
         assert.equal(excerpt('Change summary:\n- ignore this bullet\n--- src/page.ts\n+++ src/page.ts\n' + hunk), hunk);
         assert.equal(excerpt('Change summary:\n- ignore this bullet\n' + hunk), hunk);
         assert.equal(excerpt(changes), changes);
+        assert.equal(excerpt(changes + '\n+++ counter.value;'), changes + '\n+++ counter.value;');
+        assert.deepEqual(listDiffFiles(changes + '\n+++ counter.js', '/repo'), []);
     });
 
     it('keeps raw test titles, including describe blocks and modifiers', () => {
