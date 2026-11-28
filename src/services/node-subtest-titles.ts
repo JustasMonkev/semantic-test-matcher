@@ -3,6 +3,7 @@ import { parser } from '@lezer/javascript';
 
 const script = parser.configure({ dialect: 'ts' });
 const jsx = parser.configure({ dialect: 'ts jsx' });
+const NODE_RUNNERS = new Set(['test', 'it']);
 const NODE_MODIFIERS = new Set(['only', 'skip', 'todo']);
 const FUNCTION_SCOPES = new Set(['Script', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunction', 'MethodDeclaration', 'Property']);
 const BLOCK_SCOPES = new Set(['Block', 'ForStatement', 'SwitchBody', 'CatchClause', 'ClassExpression']);
@@ -17,10 +18,10 @@ function literal(node: SyntaxNode | null, text: string): string {
     return raw.length >= 2 && raw[raw.length - 1] === raw[0] ? raw.slice(1, -1) : '';
 }
 
-function nextToken(node: SyntaxNode | null): SyntaxNode | null {
-    let next = node?.nextSibling ?? null;
-    while (next?.name === 'BlockComment' || next?.name === 'LineComment') next = next.nextSibling;
-    return next;
+function adjacentToken(node: SyntaxNode | null, direction: 'nextSibling' | 'prevSibling' = 'nextSibling'): SyntaxNode | null {
+    let token = node?.[direction] ?? null;
+    while (token?.name === 'BlockComment' || token?.name === 'LineComment') token = token[direction];
+    return token;
 }
 
 // Keep the declaration itself: two identically spelled parameters are different receivers.
@@ -54,26 +55,61 @@ function resolveBinding(scopes: NodeWeakMap<Map<string, SyntaxNode>>, reference:
     }
 }
 
-// An unbound test/it is also accepted for snippets without an import. An explicitly bound
-// runner must come from node:test, not a framework whose first parameter may be test data.
-function isNodeRunner(definition: SyntaxNode | undefined, text: string, scopes: NodeWeakMap<Map<string, SyntaxNode>>): boolean {
-    if (!definition) return true;
-    let pattern = definition;
-    while (pattern.parent && ['ImportGroup', 'PatternProperty', 'ObjectPattern'].includes(pattern.parent.name)) {
-        pattern = pattern.parent;
-    }
-    const declaration = pattern.parent;
+function runnerBinding(definition: SyntaxNode, text: string, scopes: NodeWeakMap<Map<string, SyntaxNode>>) {
+    const parent = definition.parent;
+    const declaration = parent?.name === 'ImportGroup' ? parent.parent : parent;
     if (declaration?.name === 'ImportDeclaration') {
-        return !declaration.getChild('Star') && literal(declaration.getChild('String'), text) === 'node:test';
+        if (declaration.getChild('type') || literal(declaration.getChild('String'), text) !== 'node:test') return;
+        if (parent?.name !== 'ImportGroup') {
+            return declaration.getChild('Star') ? 'namespace' : 'module';
+        }
+        const imported = adjacentToken(definition, 'prevSibling');
+        const name = imported?.name === 'as' ? adjacentToken(imported, 'prevSibling') : definition;
+        if (adjacentToken(name, 'prevSibling')?.name === 'type') return;
+        return NODE_RUNNERS.has(spelling(name, text)) ? 'runner' : undefined;
     }
-    if (declaration?.name !== 'VariableDeclaration') return false;
-    const equals = nextToken(pattern);
-    const initializer = nextToken(equals);
-    const loader = initializer?.firstChild;
-    return equals?.name === 'Equals' && initializer?.name === 'CallExpression'
-        && loader?.name === 'VariableName' && spelling(loader, text) === 'require'
-        && !resolveBinding(scopes, loader, text)
-        && literal(initializer.getChild('ArgList')?.getChild('String') ?? null, text) === 'node:test';
+
+    const pattern = parent?.name === 'PatternProperty' ? parent.parent : definition;
+    if (pattern?.parent?.name !== 'VariableDeclaration') return;
+    const equals = adjacentToken(pattern);
+    if (equals?.name !== 'Equals') return;
+    const initializer = adjacentToken(equals);
+    const member = initializer?.name === 'MemberExpression';
+    const call = member ? initializer.getChild('Expression') : initializer;
+    const loader = call?.firstChild;
+    if (call?.name !== 'CallExpression' || loader?.name !== 'VariableName'
+        || spelling(loader, text) !== 'require' || resolveBinding(scopes, loader, text)
+        || literal(call.getChild('ArgList')?.getChild('Expression') ?? null, text) !== 'node:test') return;
+
+    if (parent?.name === 'PatternProperty') {
+        return !member && NODE_RUNNERS.has(spelling(parent.getChild('PropertyName') ?? definition, text)) ? 'runner' : undefined;
+    }
+    if (!member) return 'module';
+    return NODE_RUNNERS.has(spelling(initializer.getChild('PropertyName'), text)) ? 'runner' : undefined;
+}
+
+function memberReceiver(member: SyntaxNode, text: string): SyntaxNode | null {
+    const receiver = member.getChild('Expression');
+    if (receiver?.name !== 'PostfixExpression' || spelling(receiver.lastChild, text) !== '!') return receiver;
+    const operand = receiver.getChild('Expression');
+    return operand?.name === 'AwaitExpression' ? operand.getChild('Expression') : operand;
+}
+
+function nodeRunnerCall(callee: SyntaxNode, text: string, scopes: NodeWeakMap<Map<string, SyntaxNode>>) {
+    const target = callee.name === 'MemberExpression' && NODE_MODIFIERS.has(spelling(callee.getChild('PropertyName'), text))
+        ? memberReceiver(callee, text) : callee;
+    if (target?.name === 'VariableName') {
+        const binding = resolveBinding(scopes, target, text);
+        if (!binding) return NODE_RUNNERS.has(spelling(target, text)) ? 'implicit' : undefined;
+        const kind = runnerBinding(binding, text, scopes);
+        return kind === 'runner' || kind === 'module' ? 'explicit' : undefined;
+    }
+    if (target?.name !== 'MemberExpression' || !NODE_RUNNERS.has(spelling(target.getChild('PropertyName'), text))) return;
+    const receiver = memberReceiver(target, text);
+    if (receiver?.name !== 'VariableName') return;
+    const binding = resolveBinding(scopes, receiver, text);
+    const kind = binding && runnerBinding(binding, text, scopes);
+    return kind === 'namespace' || kind === 'module' ? 'explicit' : undefined;
 }
 
 export function collectNodeSubtestTitles(text: string, filePath: string): Array<{ index: number; title: string }> {
@@ -85,24 +121,16 @@ export function collectNodeSubtestTitles(text: string, filePath: string): Array<
         if (ref.name !== 'CallExpression') return;
         const call = ref.node;
         const callee = call.getChild('Expression');
-        const member = callee?.name === 'MemberExpression';
-        const receiver = member ? callee.getChild('Expression') : callee;
-        if (receiver?.name !== 'VariableName') return;
-
-        const method = member ? spelling(callee.getChild('PropertyName'), text) : '';
-        const subtest = member && method === 'test';
-        const binding = resolveBinding(scopes, receiver, text);
-        if (subtest) {
-            if (!binding || !contexts.has(binding.from)) return;
-        } else {
-            const root = spelling(receiver, text);
-            if (root !== 'test' && root !== 'it') return;
-            if ((member && !NODE_MODIFIERS.has(method)) || !isNodeRunner(binding, text, scopes)) return;
-        }
+        if (!callee) return;
+        const receiver = callee.name === 'MemberExpression' ? memberReceiver(callee, text) : null;
+        const binding = receiver?.name === 'VariableName' ? resolveBinding(scopes, receiver, text) : undefined;
+        const subtest = binding && contexts.has(binding.from) && spelling(callee.getChild('PropertyName'), text) === 'test';
+        const runner = subtest ? undefined : nodeRunnerCall(callee, text, scopes);
+        if (!subtest && !runner) return;
 
         const args = call.getChild('ArgList')?.getChildren('Expression') ?? [];
         if (!args.length || args.length > 3) return;
-        if (subtest) {
+        if (subtest || runner === 'explicit') {
             const title = literal(args[0], text).trim();
             if (title) titles.push({ index: call.from, title });
         }
@@ -110,7 +138,8 @@ export function collectNodeSubtestTitles(text: string, filePath: string): Array<
         const callback = args[args.length - 1];
         if (callback.name !== 'ArrowFunction' && callback.name !== 'FunctionExpression') return;
         const params = callback.getChild('ParamList');
-        const first = params?.getChild('(') ? nextToken(params.getChild('(')) : params?.firstChild;
+        let first = params?.getChild('(') ? adjacentToken(params.getChild('(')) : params?.firstChild;
+        if (first?.name === 'this') first = adjacentToken(params?.getChild(',') ?? null);
         if (first?.name === 'VariableDefinition') contexts.add(first.from);
     } });
     return titles;

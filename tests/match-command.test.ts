@@ -107,24 +107,36 @@ describe('match command rankers', () => {
 
     it('ranks literal Node subtests by the declarations the runner actually executes', async () => {
         const cases = [
-            ["test('parent', async t => {", "  const run = ({t: value}) => t.test('ledger');", "  await run({t: 1});", "});"],
-            ["test('parent', async t => { await t", "  .test('ledger'); });"],
-            ["test(async t => { await t.test('ledger'); });"],
-            ["test({ concurrency: 1 }, async t => { await t.test('ledger'); });"],
+            ['mjs', "import test from 'node:test'; test('parent', async t => {",
+                "  const run = ({t: value}) => t.test('ledger');", "  await run({t: 1});", "});"],
+            ['mjs', "import test from 'node:test'; test('parent', async t => { await t", "  .test('ledger'); });"],
+            ['mjs', "import test from 'node:test'; test(async t => { await t.test('ledger'); });"],
+            ['mjs', "import test from 'node:test'; test({ concurrency: 1 }, async t => { await t.test('ledger'); });"],
+            ['mjs', "import test from 'node:test'; test(`handles\nledger`, () => {});"],
+            ['mjs', "import * as runner from 'node:test'; runner.test('ledger', () => {});"],
+            ['mjs', "import * as runner from 'node:test'; runner.test('parent', async t => { await t.test('ledger'); });"],
+            ['mjs', "import { test as check } from 'node:test'; check('parent', async t => { await t.test('ledger'); });"],
+            ['mjs', "import { it as check } from 'node:test'; check('ledger', () => {});"],
+            ['cjs', "const test = require('node:test').test; test('parent', async t => { await t.test('ledger'); });"],
+            ['mjs', "import test from 'node:test'; test('parent', async t => { await t?.test('ledger'); });"],
+            ['mts', "import test from 'node:test'; test('parent', async t => { await t!.test('ledger'); });"],
+            ['mts', "import test, { type TestContext } from 'node:test';",
+                "test('parent', async function(this: TestContext, t: TestContext) { await t.test('ledger'); });"],
         ];
         await fs.writeFile('src/module.ts', 'export const ledger = 1;');
         await fs.writeFile('tests/rule.test.mjs', "import test from 'node:test'; test('parent', () => /x/.test('ledger'));");
         const runnerEnv = { ...process.env };
         delete runnerEnv.NODE_TEST_CONTEXT; // Start an independent runner, not a worker of this test.
-        for (const [index, lines] of cases.entries()) {
-            const file = 'tests/subtest.test.mjs';
-            await fs.writeFile(file, ["import test from 'node:test';", ...lines].join('\n'));
+        for (const [ext, ...lines] of cases) {
+            const file = `tests/subtest.test.${ext}`;
+            await fs.writeFile(file, lines.join('\n'));
             const { stdout } = await execFileAsync(process.execPath, ['--test', '--test-reporter=tap', file], { env: runnerEnv });
-            assert.match(stdout, /ok \d+ - ledger/);
+            assert.match(stdout, /ok \d+ - .*ledger/);
 
             const { output } = await runMatchOn('src/module.ts', '--ranker', 'heuristics', '--top-k', '1');
             assert.equal(output.results[0]?.file, file, lines.join('\n'));
-            assert.ok(output.results[0].anchorScore > 0, `missing title evidence for Node case ${index + 1}`);
+            assert.ok(output.results[0].anchorScore > 0);
+            await fs.unlink(file);
         }
     });
 

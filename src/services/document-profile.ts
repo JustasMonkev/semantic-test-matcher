@@ -81,7 +81,7 @@ const TEST_MODIFIERS = '(?:\\.(?:describe|only|skip|ignore|todo|fixme|fail|faili
 const TAGGED_TEMPLATE_TABLE = '`[^`]{0,4000}`';
 const BOUNDED_CALL_ARGUMENTS = '\\((?:[^()]|\\([^()]{0,400}\\)){0,4000}\\)';
 const PARAMETRIZED_CALL = `(?:\\.(?:each|for|skipIf|runIf)(?:${TAGGED_TEMPLATE_TABLE}|${BOUNDED_CALL_ARGUMENTS}))?`;
-const QUOTED_TITLE_ARGUMENT = /\s*\(\s*(?<quote>['"`])(?<title>(?:\\.|(?!\k<quote>|\\).)+)\k<quote>/.source;
+const QUOTED_TITLE_ARGUMENT = /\s*\(\s*(?:(?<quote>['"])(?<title>(?:\\[\s\S]|(?!\k<quote>|\\)[^\r\n])+)\k<quote>|`(?<template>(?:\\[\s\S]|[^`\\])+)`)/.source;
 const TEST_TITLE_PATTERN = new RegExp(
     NOT_AFTER_IDENTIFIER_OR_DOT + TEST_FUNCTION + TEST_MODIFIERS + PARAMETRIZED_CALL + QUOTED_TITLE_ARGUMENT,
     'g'
@@ -244,18 +244,17 @@ function collectTestTitles(text: string, filePath: string): string[] {
     const code = maskNonCode(text);
     const titles: Array<{ index: number; title: string }> = [];
     for (const match of text.matchAll(TEST_TITLE_PATTERN)) {
-        const title = match.groups!.title.trim();
+        const title = (match.groups?.title ?? match.groups?.template)?.trim();
         if (!title || code[match.index] !== text[match.index]) continue;
         // A member split across lines is not a bare global test call.
         let previous = match.index - 1;
         while (previous >= 0 && /\s/.test(code[previous])) previous--;
         if (code[previous] !== '.') titles.push({ index: match.index, title });
     }
-    // Only a potential parent AND a receiver call require scope resolution.
-    // The mask already removed comments/literals without disturbing source positions.
-    const possibleSubtest = /(?<![\w$])[A-Za-z_$][\w$]*\s*\.\s*test\s*\(/;
-    const possibleParent = /(?<![\w$.])(?:test|it)\s*(?:\.\s*(?:only|skip|todo)\s*)?\(/;
-    if (possibleSubtest.test(code) && possibleParent.test(code)) {
+    const nodeModule = /(['"])node:test\1/.test(text) && /\b(?:import|require)\b/.test(code);
+    const memberTest = /\.\s*test\s*\(/.test(code);
+    const bareParent = /(?<![\w$.])(?:test|it)\s*(?:\.\s*(?:only|skip|todo)\s*)?\(/.test(code);
+    if (nodeModule || memberTest && bareParent) {
         titles.push(...collectNodeSubtestTitles(text, filePath));
         titles.sort((a, b) => a.index - b.index);
     }
