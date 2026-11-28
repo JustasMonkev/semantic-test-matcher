@@ -134,11 +134,10 @@ async function runMatch(files: string[], options: MatchOptions, rootOptions: Roo
         job, ranking, ranking.modelResults[index], config, candidateScan.truncated,
         explain, witnesses?.get(job.source.profile.absolutePath)
     ));
-    const cacheEntries = await countProviderCacheEntries(ranking, config);
     const final = finalizeSelection(reports, candidates, config);
 
     if (options.json) {
-        printJson(final, cacheEntries);
+        printJson(final, await countProviderCacheEntries(ranking, config));
         return;
     }
     if (options.pathsOnly) {
