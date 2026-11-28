@@ -28,3 +28,22 @@ it('reserves title slots for distinct changed terms in both provider requests', 
     const noOverlap = { text: '', profile: buildDocumentProfile('/repo/math.ts', '', '/repo') };
     assert.deepEqual(buildJevQuestion(noOverlap, candidate).instructions.test_file.test_titles, titles.slice(0, 40));
 });
+
+for (const [text, diff, lateTitle] of [
+    ['export function getItems() {}', undefined, 'getItems preserves insertion order'],
+    ['', "@@ -0,0 +1 @@\n+import 'node:test';", 'loads node:test without warnings'],
+] as const) {
+    it(`keeps a title naming ${lateTitle}`, () => {
+        const source = { text, profile: buildDocumentProfile('/repo/src.ts', text, '/repo', diff) };
+        const titles = Array.from({ length: 40 }, (_, index) => `unrelated example ${index}`);
+        const file = 'suite.test.ts';
+        const code = [...titles, lateTitle].map(title => `test('${title}', () => {});`).join('\n');
+        const candidate = { file, profile: buildDocumentProfile(file, code, '/repo') };
+        const expected = [...titles.slice(0, 39), lateTitle];
+
+        assert.deepEqual(buildJevQuestion(source, candidate).instructions.test_file.test_titles, expected);
+        assert.ok(buildDecisionQuestion(source, candidate, 0).instructions.endsWith(
+            JSON.stringify({ path: file, test_titles: expected })
+        ));
+    });
+}

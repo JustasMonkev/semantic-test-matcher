@@ -1,4 +1,4 @@
-import { tokenizeText } from './text-utils.ts';
+import { canonicalizeToken, tokenizeText } from './text-utils.ts';
 import type { DocumentProfile } from './document-profile.ts';
 
 export type ModelProvider = 'jev' | 'decisions';
@@ -72,15 +72,23 @@ export function buildModelEvidence(source: ModelSource): { changed_file: Record<
 export function buildCandidateEvidence(source: ModelSource, candidate: ModelCandidate): { path: string; test_titles: string[] } {
     const titles = candidate.profile.testTitles;
     const { changeTokens, exports } = source.profile;
-    const uncovered = new Set(changeTokens.length ? changeTokens : exports);
-    if (titles.length <= MAX_TEST_TITLES || !uncovered.size) {
+    const sourceTerms = changeTokens.length ? changeTokens : exports;
+    if (titles.length <= MAX_TEST_TITLES || !sourceTerms.length) {
         return { path: candidate.file, test_titles: titles.slice(0, MAX_TEST_TITLES) };
     }
 
     // Keep the first witness for each source term, then fill unused slots in declaration order.
+    const uncovered = new Set(sourceTerms);
     const selected = new Set<number>();
     for (const [index, title] of titles.entries()) {
-        for (const token of tokenizeText(title.replace(/[^a-z0-9]+/gi, ' '))) {
+        const tokens = tokenizeText(title.replace(/[^a-z0-9]+/gi, ' '));
+        for (const part of title.match(/[a-z0-9][a-z0-9_.:/\\-]*/gi) ?? []) {
+            const joined = part.replace(/[^a-z0-9]/gi, '').toLowerCase();
+            const canonical = canonicalizeToken(part);
+            tokens.push(joined);
+            if (canonical && canonical !== joined) tokens.push(canonical);
+        }
+        for (const token of tokens) {
             if (uncovered.delete(token)) {
                 selected.add(index);
             }
