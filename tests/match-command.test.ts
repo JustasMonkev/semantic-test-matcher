@@ -176,7 +176,9 @@ describe('match command rankers', () => {
         for (const [ext, ...lines] of cases) {
             const file = `tests/subtest.test.${ext}`;
             await fs.writeFile(file, lines.join('\n'));
-            const { stdout } = await execFileAsync(process.execPath, ['--test', '--test-reporter=tap', file], { env: runnerEnv });
+            const { stdout } = await execFileAsync(
+                process.execPath, ['--experimental-strip-types', '--test', '--test-reporter=tap', file], { env: runnerEnv }
+            );
             assert.match(stdout, /ok \d+ - .*ledger/);
 
             const { output } = await runMatchOn('src/module.ts', '--ranker', 'heuristics', '--top-k', '1');
