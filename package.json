@@ -45,6 +45,7 @@
   "dependencies": {
     "@lezer/common": "^1.5.7",
     "@lezer/javascript": "^1.5.7",
+    "acorn": "8.19.0",
     "commander": "^15.0.0",
     "cross-spawn": "^7.0.6"
   }
