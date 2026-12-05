@@ -1,4 +1,5 @@
 import type { Ranker, SelectionPolicy } from '../config.ts';
+import { languageOf } from '../utils/files.ts';
 import { clamp } from '../utils/values.ts';
 import type { DocumentProfile } from './document-profile.ts';
 import type { ModelScoreResult } from './model-scorer.ts';
@@ -47,6 +48,10 @@ export const TARGETED_MODEL_THRESHOLD = 0.5;
 const MODEL_WEIGHT = 0.6;
 const STRONG_MODEL_SCORE = 0.7;
 const MIN_STRUCTURAL_NEIGHBOR_SCORE = 0.2;
+const PYTHON_MIN_EVIDENCE_SCORE = 0.05;
+const PYTHON_MIN_NEIGHBOR_SCORE = 0.02;
+const PYTHON_RELATIVE_NEIGHBOR_RATIO = 0.2;
+const PYTHON_MIN_NEIGHBOR_CAP = 5;
 const NEIGHBOR_SHARE_WHEN_MODEL_CONFIDENT = 0.1;
 const NEIGHBOR_SHARE_WHEN_MODEL_UNCERTAIN = 0.25;
 const DEFAULT_CAPPED_SELECTION_SIZE = 5;
@@ -67,6 +72,17 @@ const STRUCTURAL_WEIGHTS = {
     pathFamilyScore: 0.07,
     stemScore: 0.02,
     basenameScore: 0.01,
+};
+
+const PYTHON_CHANGE_STRUCTURAL_WEIGHTS: Record<StructuralSignal, number> = {
+    changeScore: 0.50,
+    phraseScore: 0.16,
+    anchorScore: 0.12,
+    semanticScore: 0.10,
+    interfaceScore: 0.04,
+    pathFamilyScore: 0.06,
+    stemScore: 0.015,
+    basenameScore: 0.005,
 };
 
 type StructuralSignal = keyof typeof STRUCTURAL_WEIGHTS;
@@ -98,28 +114,67 @@ function tokenWeight(token: string): number {
     return weight;
 }
 
-function totalWeight(tokens: string[]): number {
-    return tokens.reduce((sum, token) => sum + tokenWeight(token), 0);
+type TokenWeightFn = (token: string) => number;
+
+function totalWeight(tokens: string[], weightOf: TokenWeightFn = tokenWeight): number {
+    return tokens.reduce((sum, token) => sum + weightOf(token), 0);
 }
 
-function weightedOverlap(left: string[], right: string[]): number {
+function weightedOverlap(left: string[], right: string[], weightOf: TokenWeightFn = tokenWeight): number {
     const leftTokens = uniqueTokens(left);
     const rightTokens = uniqueTokens(right);
     if (!leftTokens.length || !rightTokens.length) {
         return 0;
     }
     const rightSet = new Set(rightTokens);
-    const sharedWeight = totalWeight(leftTokens.filter((token) => rightSet.has(token)));
-    return (sharedWeight * 2) / (totalWeight(leftTokens) + totalWeight(rightTokens));
+    const sharedWeight = totalWeight(leftTokens.filter((token) => rightSet.has(token)), weightOf);
+    const denominator = totalWeight(leftTokens, weightOf) + totalWeight(rightTokens, weightOf);
+    return denominator > 0 ? (sharedWeight * 2) / denominator : 0;
 }
 
-function focusedWeightedOverlap(reference: string[], candidate: string[]): number {
+function focusedWeightedOverlap(reference: string[], candidate: string[], weightOf: TokenWeightFn = tokenWeight): number {
     const candidateTokens = uniqueTokens(candidate);
     if (!reference.length || !candidateTokens.length) {
         return 0;
     }
     const referenceSet = new Set(reference);
-    return totalWeight(candidateTokens.filter((token) => referenceSet.has(token))) / totalWeight(candidateTokens);
+    const denominator = totalWeight(candidateTokens, weightOf);
+    return denominator > 0
+        ? totalWeight(candidateTokens.filter((token) => referenceSet.has(token)), weightOf) / denominator
+        : 0;
+}
+
+function buildPythonIdfWeight(candidates: RankedMatchCandidate[]): TokenWeightFn {
+    if (candidates.length <= 1) {
+        return () => 1;
+    }
+    const docFreq = new Map<string, number>();
+    for (const item of candidates) {
+        const { profile } = item;
+        const seen = new Set([
+            ...profile.stemTokens,
+            ...profile.basenameTokens,
+            ...profile.pathFamilyTokens,
+            ...profile.imports,
+            ...profile.testNames,
+            ...profile.phraseTokens,
+            ...profile.rareAnchorTokens,
+            ...profile.semanticTokens,
+            ...profile.contentTokens,
+            ...profile.lateCallTokens,
+        ]);
+        for (const token of seen) {
+            docFreq.set(token, (docFreq.get(token) ?? 0) + 1);
+        }
+    }
+    const total = candidates.length + 1;
+    return (token: string) => {
+        const df = docFreq.get(token) ?? 0;
+        if (df === 0) {
+            return 0.5;
+        }
+        return Math.log(total / (df + 1)) + 0.1;
+    };
 }
 
 function anchorOverlap(source: DocumentProfile, candidate: DocumentProfile): number {
@@ -225,6 +280,86 @@ function changeOverlap(source: DocumentProfile, candidate: DocumentProfile): num
     return Math.max(publicFalloutScore, internalChangeScore * evidenceWeight);
 }
 
+function pythonChangeOverlap(source: DocumentProfile, candidate: DocumentProfile, weightOf: TokenWeightFn): number {
+    if (!hasChangeEvidence(source)) {
+        return 0;
+    }
+    const changeTokenGroups = [source.changeTokens, source.changePhraseTokens].filter((tokens) => tokens.length > 0);
+    const averageCoverage = (candidateTokens: string[]): number => {
+        const coverages = changeTokenGroups.map((tokens) => focusedWeightedOverlap(candidateTokens, tokens, weightOf));
+        return coverages.reduce((sum, coverage) => sum + coverage, 0) / coverages.length;
+    };
+    const publicTokens = uniqueTokens([
+        ...candidate.stemTokens,
+        ...candidate.basenameTokens,
+        ...candidate.testNames,
+        ...candidate.pathFamilyTokens,
+    ]);
+    const bodyTokens = uniqueTokens([
+        ...publicTokens,
+        ...candidate.imports,
+        ...candidate.rareAnchorTokens,
+        ...candidate.phraseTokens,
+        ...candidate.semanticTokens,
+        ...candidate.contentTokens,
+        ...candidate.lateCallTokens,
+    ]);
+    const bodyCoverage = averageCoverage(bodyTokens);
+    const publicCoverage = averageCoverage(publicTokens);
+    return clamp(bodyCoverage * 0.85 + publicCoverage * 0.35, 0, 1);
+}
+
+function pythonAnchorOverlap(
+    source: DocumentProfile,
+    candidate: DocumentProfile,
+    changeScore: number,
+    sourceHasChangeEvidence: boolean,
+    weightOf: TokenWeightFn
+): number {
+    if (!sourceHasChangeEvidence) {
+        return anchorOverlap(source, candidate);
+    }
+    const changedSet = new Set([...source.changeTokens, ...source.changePhraseTokens]);
+    const changedExports = source.exports.filter((token) => changedSet.has(token));
+    const changedExportScore = changedExports.length
+        ? Math.max(
+            overlapCoefficient(changedExports, candidate.imports),
+            overlapCoefficient(changedExports, candidate.testNames),
+        )
+        : 0;
+    const wholeExportScore = Math.max(
+        weightedOverlap(source.exports, candidate.imports, weightOf),
+        weightedOverlap(source.exports, candidate.testNames, weightOf),
+    );
+    const damp = 0.25 + 0.75 * Math.min(1, changeScore / 0.2);
+    return Math.min(MAX_ANCHOR_SCORE, Math.max(
+        changedExportScore,
+        wholeExportScore * damp,
+        focusedWeightedOverlap(source.rareAnchorTokens, candidate.rareAnchorTokens, weightOf),
+        weightedOverlap(source.rareAnchorTokens, candidate.rareAnchorTokens, weightOf),
+    ));
+}
+
+function pythonStructuralSignals(
+    source: DocumentProfile,
+    candidate: DocumentProfile,
+    sourceHasChangeEvidence: boolean,
+    weightOf: TokenWeightFn
+): StructuralSignals {
+    const changeScore = pythonChangeOverlap(source, candidate, weightOf);
+    const nameDamp = sourceHasChangeEvidence && changeScore < 0.05 ? 0.25 : 1;
+    return {
+        changeScore,
+        phraseScore: weightedOverlap(source.phraseTokens, candidate.phraseTokens, weightOf),
+        anchorScore: pythonAnchorOverlap(source, candidate, changeScore, sourceHasChangeEvidence, weightOf),
+        semanticScore: weightedOverlap(source.semanticTokens, candidate.semanticTokens, weightOf),
+        interfaceScore: interfaceOverlap(source, candidate),
+        pathFamilyScore: pathFamilyOverlap(source, candidate),
+        stemScore: overlapCoefficient(source.stemTokens, candidate.stemTokens) * nameDamp,
+        basenameScore: overlapCoefficient(source.basenameTokens, candidate.basenameTokens) * nameDamp,
+    };
+}
+
 function structuralSignals(source: DocumentProfile, candidate: DocumentProfile): StructuralSignals {
     return {
         changeScore: changeOverlap(source, candidate),
@@ -238,8 +373,20 @@ function structuralSignals(source: DocumentProfile, candidate: DocumentProfile):
     };
 }
 
-function blendStructuralSignals(signals: StructuralSignals, sourceHasChangeEvidence: boolean): number {
-    const weights = sourceHasChangeEvidence ? STRUCTURAL_WEIGHTS : { ...STRUCTURAL_WEIGHTS, changeScore: 0 };
+function blendStructuralSignals(
+    signals: StructuralSignals,
+    sourceHasChangeEvidence: boolean,
+    isPython = false,
+    sourceExposesInterface = true
+): number {
+    const baseWeights = isPython && sourceHasChangeEvidence ? PYTHON_CHANGE_STRUCTURAL_WEIGHTS : STRUCTURAL_WEIGHTS;
+    const weights = { ...baseWeights };
+    if (!sourceHasChangeEvidence) {
+        weights.changeScore = 0;
+    }
+    if (isPython && !sourceExposesInterface) {
+        weights.interfaceScore = 0;
+    }
     let weightedSum = 0;
     let weightTotal = 0;
     for (const signal of Object.keys(weights) as StructuralSignal[]) {
@@ -268,10 +415,15 @@ function explainMatch(source: DocumentProfile, candidate: DocumentProfile, ancho
 
 export function rankMatches(source: RankedMatchSource, candidates: RankedMatchCandidate[], explain = false): MatchCandidate[] {
     const sourceHasChangeEvidence = hasChangeEvidence(source.profile);
+    const isPython = languageOf(source.profile.relativePath) === 'python';
+    const sourceExposesInterface = source.profile.commandTokens.length > 0 || source.profile.optionTokens.length > 0;
+    const pythonWeightOf = isPython ? buildPythonIdfWeight(candidates) : undefined;
     return candidates
         .map((item) => {
-            const signals = structuralSignals(source.profile, item.profile);
-            const structuralScore = blendStructuralSignals(signals, sourceHasChangeEvidence);
+            const signals = pythonWeightOf
+                ? pythonStructuralSignals(source.profile, item.profile, sourceHasChangeEvidence, pythonWeightOf)
+                : structuralSignals(source.profile, item.profile);
+            const structuralScore = blendStructuralSignals(signals, sourceHasChangeEvidence, isPython, sourceExposesInterface);
             const modelScore = item.modelScore ?? item.jevScore;
             const blendedScore = modelScore === undefined
                 ? structuralScore
@@ -384,7 +536,10 @@ function selectAdaptive(matches: MatchCandidate[], topK: number | undefined, ran
     const strongestModel = matches.reduce((best, match) => Math.max(best, usableModelScore(match) ?? 0), 0);
     const modelUncertain = ranker === 'heuristics' || strongestModel < STRONG_MODEL_SCORE;
 
-    if (modelUncertain && strongestStructural < MIN_STRUCTURAL_NEIGHBOR_SCORE) {
+    const isPython = matches.every((match) => languageOf(match.file) === 'python');
+    const minEvidenceScore = isPython ? PYTHON_MIN_EVIDENCE_SCORE : MIN_STRUCTURAL_NEIGHBOR_SCORE;
+
+    if (modelUncertain && strongestStructural < minEvidenceScore) {
         return capSelection(matches, topK, `No strong ${strongEvidenceKinds(ranker)} evidence; all candidates retained`, {
             affirmativeCount: affirmative.length,
             structuralNeighborCount: 0,
@@ -395,7 +550,13 @@ function selectAdaptive(matches: MatchCandidate[], topK: number | undefined, ran
 
     const neighborShare = modelUncertain ? NEIGHBOR_SHARE_WHEN_MODEL_UNCERTAIN : NEIGHBOR_SHARE_WHEN_MODEL_CONFIDENT;
     const neighborRank = Math.max(0, Math.ceil(structuralScores.length * neighborShare) - 1);
-    const structuralCutoff = Math.max(MIN_STRUCTURAL_NEIGHBOR_SCORE, structuralScores[neighborRank] ?? 1);
+    const structuralCutoff = isPython && modelUncertain
+        ? Math.max(
+            PYTHON_MIN_NEIGHBOR_SCORE,
+            strongestStructural * PYTHON_RELATIVE_NEIGHBOR_RATIO,
+            structuralScores[Math.min(structuralScores.length - 1, Math.max(neighborRank, PYTHON_MIN_NEIGHBOR_CAP - 1))] ?? 1,
+        )
+        : Math.max(MIN_STRUCTURAL_NEIGHBOR_SCORE, structuralScores[neighborRank] ?? 1);
     const affirmativeFiles = new Set(affirmative.map((match) => match.file));
     let importOnlyCount = 0;
     const eligible = matches.filter(match => {
