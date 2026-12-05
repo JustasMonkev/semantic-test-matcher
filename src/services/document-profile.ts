@@ -3,6 +3,7 @@ import { interleaveUniqueTokens } from '../utils/arrays.ts';
 import { normalizePathSeparators } from '../utils/paths.ts';
 import { canonicalizeToken, splitIntoParts, tokenizeText, uniqueTokens } from './text-utils.ts';
 import { collectNodeSubtestTitles } from './node-subtest-titles.ts';
+import { declarationSyntaxOf } from './language-syntax.ts';
 import { collectChangedLines, type ChangedLines } from './unified-diff.ts';
 
 export type DocumentKind = 'source' | 'test' | 'fixture' | 'unknown';
@@ -89,7 +90,7 @@ const TEST_TITLE_PATTERN = new RegExp(
 
 const TEST_FILE_NAME = /(?:\.(?:test|spec)|_test)\.[cm]?[jt]sx?$/i;
 const FIXTURE_PATH = /(^|\/)(fixture|fixtures|__fixtures__)\//i;
-const FIXTURE_FILE_NAME = /\.(fixture)\.[cm]?[jt]sx?$/i;
+const FIXTURE_FILE_NAME = /\.(fixture)\.[cm]?[jt]sx?$|(?:^|\/)conftest\.py$/i;
 const TEST_DIRECTORY_PATH = /(^|\/)(test|tests|__tests__)\//i;
 
 const KEYWORDS_FOLLOWED_BY_EXPRESSION = new Set([
@@ -239,7 +240,7 @@ function maskNonCode(text: string): string {
     return masked;
 }
 
-function collectTestTitles(text: string, filePath: string): string[] {
+function collectScriptTestTitles(text: string, filePath: string): string[] {
     if (!/\b(?:test|describe|it)\b/.test(text) || !/['"`]/.test(text)) return [];
     const code = maskNonCode(text);
     const titles: Array<{ index: number; title: string }> = [];
@@ -258,13 +259,21 @@ function collectTestTitles(text: string, filePath: string): string[] {
         titles.push(...collectNodeSubtestTitles(text, filePath));
         titles.sort((a, b) => a.index - b.index);
     }
-    return uniqueTokens(titles.map(({ title }) => title.slice(0, MAX_TITLE_LENGTH)));
+    return titles.map(({ title }) => title);
+}
+
+function collectTestTitles(text: string, filePath: string): string[] {
+    const syntax = declarationSyntaxOf(filePath);
+    const titles = !syntax
+        ? collectScriptTestTitles(text, filePath)
+        : hasTestFileName(filePath) ? syntax.testTitles(syntax.maskNonCode(text), text) : [];
+    return uniqueTokens(titles.map((title) => title.slice(0, MAX_TITLE_LENGTH)));
 }
 
 function collectStemTokens(basename: string): string[] {
     const stem = basename
         .replace(/\.[^.]+$/u, '')
-        .replace(/\.(test|spec)$/iu, '');
+        .replace(declarationSyntaxOf(basename)?.testAffix ?? /\.(test|spec)$/iu, '');
 
     return uniqueTokens(
         splitIntoParts(stem)
@@ -342,8 +351,8 @@ function pathFamilies(segments: string[]): string[] {
     return uniqueTokens(families);
 }
 
-function collectPathFamilyTokens(relativePath: string, text: string): string[] {
-    const paths = [relativePath, ...collectImportedPaths(text)];
+function collectPathFamilyTokens(relativePath: string, importedPaths: string[]): string[] {
+    const paths = [declarationSyntaxOf(relativePath) ? relativePath.replace(/\.\w+$/, '') : relativePath, ...importedPaths];
     return uniqueTokens(paths.flatMap((value) => pathFamilies(pathSegments(value)))).slice(0, MAX_PATH_FAMILY_TOKENS);
 }
 
@@ -447,6 +456,25 @@ function collectLateCallTokens(code: string, keptContentTokens: string[]): strin
         .slice(0, MAX_LATE_CALL_TOKENS);
 }
 
+function collectDeclarations(relativePath: string, text: string) {
+    const syntax = declarationSyntaxOf(relativePath);
+    if (!syntax) {
+        return {
+            code: stripCommentsAndStrings(text),
+            exports: collectExportedSymbols(text),
+            imports: collectImportedSymbols(text),
+            importedPaths: collectImportedPaths(text),
+        };
+    }
+    const code = syntax.maskNonCode(text);
+    return {
+        code,
+        exports: uniqueTokens(syntax.exportedNames(code).flatMap(identifierTokens)),
+        imports: uniqueTokens(syntax.importedNameLists(code).flatMap(originalNamesInBraceList)),
+        importedPaths: syntax.importedPaths(code, text),
+    };
+}
+
 function determineKind(relativePath: string): DocumentKind {
     const normalized = normalizePathSeparators(relativePath);
     if (hasTestFileName(normalized)) {
@@ -494,7 +522,8 @@ function createSummary(profile: Omit<DocumentProfile, 'summary' | 'preview'>): s
 }
 
 function hasTestFileName(relativePath: string): boolean {
-    return TEST_FILE_NAME.test(normalizePathSeparators(relativePath));
+    const normalized = normalizePathSeparators(relativePath);
+    return (declarationSyntaxOf(normalized)?.testFileName ?? TEST_FILE_NAME).test(normalized);
 }
 
 export function isTestLikeSource(relativePath: string, text: string): boolean {
@@ -518,19 +547,17 @@ export function buildDocumentProfile(
     const basename = path.basename(absolutePath);
     const basenameTokens = tokenizeText(basename);
     const stemTokens = collectStemTokens(basename);
-    const pathFamilyTokens = collectPathFamilyTokens(relativePath, text);
+    const { code, exports, imports, importedPaths } = collectDeclarations(relativePath, text);
+    const pathFamilyTokens = collectPathFamilyTokens(relativePath, importedPaths);
     const changedLines = collectChangedLines(diffText, relativePath, cwd, diffRoot);
     const hasChangedLines = changedLines.added.length > 0 || changedLines.removed.length > 0;
     const changeTokens = hasChangedLines ? collectChangeTokens(changedLines) : [];
     const changePhraseTokens = hasChangedLines ? collectChangePhraseTokens(changedLines, relativePath) : [];
-    const exports = collectExportedSymbols(text);
-    const imports = collectImportedSymbols(text);
     const testTitles = collectTestTitles(text, relativePath);
     const testNames = uniqueTokens(testTitles.flatMap(identifierTokens));
     const commandTokens = collectCommandTokens(text);
     const optionTokens = collectOptionTokens(text);
     const rareAnchorTokens = collectRareAnchorTokens(text, relativePath);
-    const code = stripCommentsAndStrings(text);
     const allContentTokens = uniqueTokens(tokenizeText(code));
     const contentTokens = allContentTokens.slice(0, MAX_CONTENT_TOKENS);
 

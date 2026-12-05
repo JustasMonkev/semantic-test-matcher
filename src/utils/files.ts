@@ -14,9 +14,23 @@ const SKIPPED_DIRECTORIES = new Set([
     '.cache',
     '.parcel-cache',
     '.next',
+    'vendor',
+    'venv',
+    '.venv',
+    '__pycache__',
 ]);
 
-const SCRIPT_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.mts', '.cjs', '.cts']);
+export type Language = 'script' | 'go' | 'python';
+
+const LANGUAGE_BY_EXTENSION = new Map<string, Language>([
+    ...['.ts', '.tsx', '.js', '.jsx', '.mjs', '.mts', '.cjs', '.cts'].map((extension) => [extension, 'script'] as const),
+    ['.go', 'go'],
+    ['.py', 'python'],
+]);
+
+export function languageOf(filePath: string): Language | undefined {
+    return LANGUAGE_BY_EXTENSION.get(path.extname(filePath));
+}
 
 export const MAX_CANDIDATE_FILES = 1000;
 export const MAX_CANDIDATE_BYTES = 1_000_000;
@@ -35,7 +49,7 @@ export async function readCandidateText(filePath: string): Promise<string | unde
 }
 
 export function isAllowedFile(filePath: string): boolean {
-    return SCRIPT_EXTENSIONS.has(path.extname(filePath));
+    return languageOf(filePath) !== undefined;
 }
 
 export interface CollectCandidateFilesResult {

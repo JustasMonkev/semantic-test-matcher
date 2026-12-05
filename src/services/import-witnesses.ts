@@ -2,7 +2,9 @@ import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { parse } from 'acorn';
+import { languageOf } from '../utils/files.ts';
 import { isPathInside, normalizePathSeparators } from '../utils/paths.ts';
+import { pythonImportStatements } from './language-syntax.ts';
 
 const maxFiles = 1_000;
 const maxFileBytes = 128 * 1024;
@@ -10,8 +12,16 @@ const maxTotalBytes = 8 * 1024 * 1024;
 const maxEdgesPerFile = 64;
 const maxEdgesVisited = 64_000;
 
-export function isNativeModule(file: string): boolean {
+function isNativeModule(file: string): boolean {
     return /\.m?js$/.test(file);
+}
+
+function readsImports(file: string): boolean {
+    return isNativeModule(file) || file.endsWith('.py');
+}
+
+export function supportsImportWitnesses(file: string): boolean {
+    return readsImports(file) || file.endsWith('.go');
 }
 
 // Reuse candidate contents already read for ranking. Cache admission affects only I/O:
@@ -20,7 +30,7 @@ export function candidateModuleCache() {
     const texts = new Map<string, string>();
     let bytesLeft = maxTotalBytes;
     function remember(file: string, text: string) {
-        if (!isNativeModule(file)) return;
+        if (!readsImports(file)) return;
         const bytes = Buffer.byteLength(text);
         if (bytes <= Math.min(bytesLeft, maxFileBytes)) {
             texts.set(file, text);
@@ -46,14 +56,45 @@ function relativeImports(file: string, text: string): string[] {
     return [...edges];
 }
 
+function firstWords(list: string): string[] {
+    return list.replace(/[()]/g, '').split(',').map(part => part.trim().split(/[\s;]+/)[0]);
+}
+
+function pythonModules(text: string): string[] {
+    const modules = new Set<string>();
+    for (const [, from, names, imported] of pythonImportStatements(text)) {
+        const found = from === undefined
+            ? firstWords(imported)
+            : [from, ...firstWords(names).map(name => `${from}${from.endsWith('.') ? '' : '.'}${name}`)];
+        for (const module of found) {
+            if (/^(?:\.+|\.*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)$/.test(module)) modules.add(module);
+            if (modules.size >= maxEdgesPerFile) return [...modules];
+        }
+    }
+    return [...modules];
+}
+
+function pythonModulePaths(cwd: string, file: string, module: string): string[] {
+    const dotted = module.replace(/^\.+/, '');
+    const dots = module.length - dotted.length;
+    const bases = dots
+        ? [path.resolve(path.dirname(file), ...Array<string>(dots - 1).fill('..'))]
+        : [cwd, path.join(cwd, 'src')];
+    const parts = dotted ? dotted.split('.') : [];
+    return bases.flatMap(base => parts.length
+        ? [path.join(base, ...parts, '__init__.py'), `${path.join(base, ...parts)}.py`]
+        : [path.join(base, '__init__.py')]);
+}
+
 // Index only positive one- and two-edge witnesses. A missing path (including a budget miss)
 // is not evidence of independence; existing lexical/model eligibility stays intact.
 export async function findImportWitnesses(
     cwd: string, candidates: readonly string[], changes: readonly string[], candidateTexts?: ReadonlyMap<string, string>
 ) {
     const witnesses = new Map<string, Map<string, string[]>>();
-    const targets = new Set(changes.filter(file => isNativeModule(file) && isPathInside(cwd, file)));
-    if (!targets.size || !candidates.some(isNativeModule)) return witnesses;
+    const targets = new Set(changes.filter(file => supportsImportWitnesses(file) && isPathInside(cwd, file)));
+    if (!targets.size || !candidates.some(supportsImportWitnesses)) return witnesses;
+    const targetLanguages = new Set([...targets].map(languageOf));
 
     const realRoot = await fs.realpath(cwd);
     const imports = new Map<string, string[]>();
@@ -69,6 +110,22 @@ export async function findImportWitnesses(
         if (real !== path.join(realRoot, path.relative(cwd, file))) return;
         const stat = await fs.stat(real);
         if (stat.isFile()) return real;
+    }
+    async function isRegular(file: string) {
+        if (!verified.has(file)) verified.set(file, Boolean(await regularPath(file).catch(() => undefined)));
+        return verified.get(file);
+    }
+    async function pythonImports(file: string, text: string) {
+        const links: string[] = [];
+        for (const module of pythonModules(text)) {
+            for (const option of pythonModulePaths(cwd, file, module)) {
+                if (await isRegular(option)) {
+                    links.push(option);
+                    break;
+                }
+            }
+        }
+        return links;
     }
     async function moduleText(file: string) {
         const limit = Math.min(bytesLeft, maxFileBytes);
@@ -102,7 +159,7 @@ export async function findImportWitnesses(
         let links: string[] = [];
         try {
             const text = await moduleText(file);
-            if (text !== undefined) links = relativeImports(file, text);
+            if (text !== undefined) links = file.endsWith('.py') ? await pythonImports(file, text) : relativeImports(file, text);
         } catch {
             // Missing, unreadable or unsupported syntax: no static witness.
         }
@@ -112,8 +169,7 @@ export async function findImportWitnesses(
     async function record(candidate: string, target: string, via?: string) {
         const files = via ? [path.resolve(cwd, candidate), via, target] : [path.resolve(cwd, candidate), target];
         for (const file of files) {
-            if (!verified.has(file)) verified.set(file, Boolean(await regularPath(file).catch(() => undefined)));
-            if (!verified.get(file)) return;
+            if (!await isRegular(file)) return;
         }
         let matches = witnesses.get(target);
         if (!matches) {
@@ -125,8 +181,15 @@ export async function findImportWitnesses(
     }
 
     for (const candidate of candidates) {
-        if (!isNativeModule(candidate)) continue;
+        if (!targetLanguages.has(languageOf(candidate))) continue;
         const file = path.resolve(cwd, candidate);
+        if (file.endsWith('_test.go')) {
+            for (const target of targets) {
+                if (target !== file && target.endsWith('.go') && path.dirname(target) === path.dirname(file)) await record(candidate, target);
+            }
+            continue;
+        }
+        if (!readsImports(candidate)) continue;
         const direct = await edges(file);
         for (const imported of direct) {
             if (--edgesLeft < 0) return witnesses;

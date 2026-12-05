@@ -20,6 +20,15 @@ function relativeSorted(root: string, files: string[]): string[] {
 }
 
 describe('collectCandidateFiles', () => {
+    it('collects Go and Python files and skips their dependency and cache directories', async () => {
+        const root = await makeTree([
+            'pkg/server_test.go', 'tests/test_app.py', 'notes.md',
+            'vendor/dep/dep_test.go', 'venv/lib/test_x.py', 'pkg/__pycache__/test_app.py',
+        ]);
+        const { files } = await collectCandidateFiles(['.'], ['**/*'], [], root);
+        assert.deepEqual(relativeSorted(root, files), ['pkg/server_test.go', 'tests/test_app.py']);
+    });
+
     it('does not scan cwd for empty seeds and rejects unsupported glob seeds', async () => {
         const root = await makeTree(['tests/a.test.ts']);
         assert.deepEqual(await collectCandidateFiles([], ['**/*'], [], root), { files: [], truncated: false });

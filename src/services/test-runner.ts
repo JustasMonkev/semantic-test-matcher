@@ -3,6 +3,8 @@ import fs from 'node:fs/promises';
 import { constants } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import { languageOf } from '../utils/files.ts';
+import { normalizePathSeparators } from '../utils/paths.ts';
 import { commandArguments } from '../utils/shell.ts';
 import { OPENAI_API_KEY_NAMES } from './decisions.ts';
 import { JEV_API_KEY_NAMES } from './jev.ts';
@@ -16,6 +18,7 @@ const COMMAND_FOR_DEPENDENCY: Array<[dependency: string, command: string]> = [
     ['@playwright/test', 'npx playwright test'],
     ['mocha', 'npx mocha'],
 ];
+const PYTEST_MARKERS = ['pyproject.toml', 'pytest.ini', 'setup.cfg', 'tox.ini', 'conftest.py'];
 
 const OPTIONS_TAKING_A_VALUE: Record<string, ReadonlySet<string>> = {
     jest: new Set([
@@ -78,7 +81,19 @@ async function readPackageManifest(cwd: string) {
     }
 }
 
-export async function detectTestCommand(cwd: string): Promise<string | undefined> {
+async function hasAnyFile(cwd: string, names: string[]): Promise<boolean> {
+    const found = await Promise.all(names.map((name) => fs.access(path.join(cwd, name)).then(() => true, () => false)));
+    return found.includes(true);
+}
+
+export async function detectTestCommand(cwd: string, files: readonly string[] = []): Promise<string | undefined> {
+    const languages = new Set(files.map(languageOf));
+    if (languages.size === 1 && languages.has('go')) {
+        return await hasAnyFile(cwd, ['go.mod']) ? 'go test' : undefined;
+    }
+    if (languages.size === 1 && languages.has('python')) {
+        return await hasAnyFile(cwd, PYTEST_MARKERS) ? 'python -m pytest' : undefined;
+    }
     const manifest = await readPackageManifest(cwd);
     if (!manifest) {
         return undefined;
@@ -104,13 +119,24 @@ function exitCodeOf(code: number | null, signal: NodeJS.Signals | null): number 
     return signal ? 128 + constants.signals[signal] : 1;
 }
 
+export function testTargets(command: string, files: readonly string[], cwd: string): readonly string[] {
+    const [executable, subcommand] = commandArguments(command);
+    if (executable !== 'go' || subcommand !== 'test') {
+        return files;
+    }
+    return [...new Set(files.map((file) => {
+        const directory = normalizePathSeparators(path.relative(cwd, path.dirname(path.resolve(cwd, file))));
+        return directory ? `./${directory}` : '.';
+    }))];
+}
+
 export async function runSelectedTests(command: string, files: string[], cwd: string): Promise<number> {
     const runnerWouldRunWholeSuite = !files.length;
     if (runnerWouldRunWholeSuite) {
         return 0;
     }
     const [executable, ...args] = commandArguments(command);
-    const testPaths = [...new Set(files.map((file) => path.resolve(cwd, file)))];
+    const testPaths = [...new Set(testTargets(command, files.map((file) => path.resolve(cwd, file)), cwd))];
     return new Promise((resolve, reject) => {
         const child = spawn(executable, [...args, ...testPaths], {
             cwd,
@@ -172,7 +198,7 @@ export async function promptAndRunTests(files: string[], cwd: string): Promise<n
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
         throw new Error('Test execution needs an interactive terminal. Use --json or --paths-only for selection without running tests.');
     }
-    const command = await askForTestCommand(await detectTestCommand(cwd));
+    const command = await askForTestCommand(await detectTestCommand(cwd, files));
     if (command === undefined) {
         return SIGINT_EXIT_CODE;
     }
