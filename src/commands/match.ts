@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { candidateModuleCache, findImportWitnesses, isNativeModule } from '../services/import-witnesses.ts';
+import { candidateModuleCache, findImportWitnesses, supportsImportWitnesses } from '../services/import-witnesses.ts';
 import { resolveConfig, type MatchCommandOptions, type Ranker, type RootOptions, type RuntimeConfig } from '../config.ts';
 import { getDecisionsCacheEntryCount } from '../services/decisions.ts';
 import { isTestLike, isTestLikeSource } from '../services/document-profile.ts';
@@ -20,7 +20,7 @@ import {
 import { createScorerFromConfig } from '../services/model-scorer-factory.ts';
 import { ModelScorerError, type ModelScorer, type ModelScoreResult } from '../services/model-scorer.ts';
 import { selectRepresentatives, type RepresentativeSelection } from '../services/representative-selection.ts';
-import { detectTestCommand, promptAndRunTests } from '../services/test-runner.ts';
+import { detectTestCommand, promptAndRunTests, testTargets } from '../services/test-runner.ts';
 import { listDiffFiles, resolveDiffRoot, stripFormatPatchPreambles } from '../services/unified-diff.ts';
 import { collectCandidateFiles, isAllowedFile, MAX_CANDIDATE_FILES, readCandidateText } from '../utils/files.ts';
 import { parseStdinList, readStdinText } from '../utils/io.ts';
@@ -122,7 +122,7 @@ async function runMatch(files: string[], options: MatchOptions, rootOptions: Roo
         changes.isAutomatic ? (file) => isRunnableCandidate(file, cwd) : undefined
     );
     const adaptive = config.match.selectionPolicy === 'adaptive' || config.match.selectionPolicy === 'representative';
-    const modules = adaptive && changes.paths.some(isNativeModule) ? candidateModuleCache() : undefined;
+    const modules = adaptive && changes.paths.some(supportsImportWitnesses) ? candidateModuleCache(changes.paths) : undefined;
     const candidates = await loadCandidates(candidateScan.files, cwd, modules?.remember);
     const jobs = await prepareChangeJobs(changes, candidates, cwd);
     const witnesses = modules
@@ -414,9 +414,9 @@ async function runOrSuggestTests(files: string[], isAutomatic: boolean, quiet: b
     if (quiet) {
         return;
     }
-    const testCommand = await detectTestCommand(cwd);
+    const testCommand = await detectTestCommand(cwd, files);
     if (testCommand) {
-        console.log(`\nRun: ${testCommand} ${files.map(quoteShellArgument).join(' ')}`);
+        console.log(`\nRun: ${testCommand} ${testTargets(testCommand, files, cwd).map(quoteShellArgument).join(' ')}`);
     }
 }
 

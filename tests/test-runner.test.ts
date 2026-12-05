@@ -97,6 +97,20 @@ describe('selected test execution', () => {
         await assert.rejects(runSelectedTests('rbt-nonexistent-test-executable', ['tests/price.test.ts'], root), { code: 'ENOENT' });
     });
 
+    it('gives go test package directories relative to the module root instead of test files', async t => {
+        const bin = path.join(root, 'bin');
+        await fs.mkdir(bin);
+        await fs.writeFile(path.join(bin, 'go'), `#!/bin/sh\nexec "${process.execPath}" "${path.join(root, 'runner script.mjs')}" "$@"\n`, { mode: 0o755 });
+        const savedPath = process.env.PATH;
+        process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+        t.after(() => { process.env.PATH = savedPath; });
+        const files = ['pkg/a_test.go', 'pkg/b_test.go', 'root_test.go', 'internal/db/c_test.go'];
+        assert.equal(await runSelectedTests('go test -count=1', files, root), 0);
+        assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, 'args.json'), 'utf8')), [
+            'test', '-count=1', './pkg', '.', './internal/db',
+        ]);
+    });
+
     it('reports signal termination as a nonzero exit', async () => {
         await fs.writeFile(path.join(root, 'signal.mjs'), "process.kill(process.pid, 'SIGTERM');");
         const status = await runSelectedTests(`"${process.execPath}" signal.mjs`, ['test.ts'], root);
@@ -167,6 +181,22 @@ describe('test command detection', () => {
         assert.equal(await detect({ scripts: { test: 'vitest run src' } }), undefined);
         assert.equal(await detect({ scripts: { test: 'jest --ci tests' }, devDependencies: { jest: '1' } }), 'npx jest');
         assert.equal(await detect({ scripts: { test: "mocha --spec 'tests/**'" }, devDependencies: { mocha: '1' } }), 'npx mocha');
+    });
+
+    it('suggests go test or pytest for Go or Python selections, ahead of package.json', async () => {
+        await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ devDependencies: { vitest: '1' } }));
+        await fs.writeFile(path.join(root, 'go.mod'), 'module example.com/shop\n');
+        await fs.writeFile(path.join(root, 'conftest.py'), '');
+        assert.equal(await detectTestCommand(root, ['pkg/a_test.go', 'pkg/b_test.go']), 'go test');
+        assert.equal(await detectTestCommand(root, ['tests/test_a.py']), 'python -m pytest');
+        assert.equal(await detectTestCommand(root, ['tests/a.test.ts']), 'npx vitest run');
+        assert.equal(await detectTestCommand(root, ['pkg/a_test.go', 'tests/test_a.py']), undefined);
+        assert.equal(await detectTestCommand(root, ['pkg/a_test.go', 'tests/a.test.ts']), undefined);
+        assert.equal(await detectTestCommand(root, ['tests/test_a.py', 'tests/a.test.ts']), undefined);
+        await fs.rm(path.join(root, 'go.mod'));
+        await fs.rm(path.join(root, 'conftest.py'));
+        assert.equal(await detectTestCommand(root, ['pkg/a_test.go']), undefined);
+        assert.equal(await detectTestCommand(root, ['tests/test_a.py']), undefined);
     });
 
     it('gives no guess when the runner is unknown or package.json is missing or invalid', async () => {

@@ -14,9 +14,21 @@ const SKIPPED_DIRECTORIES = new Set([
     '.cache',
     '.parcel-cache',
     '.next',
+    'vendor',
+    'venv',
+    '.venv',
+    '__pycache__',
 ]);
 
 const SCRIPT_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.mts', '.cjs', '.cts']);
+
+export function languageOf(filePath: string): 'script' | 'go' | 'python' | undefined {
+    const extension = path.extname(filePath);
+    if (SCRIPT_EXTENSIONS.has(extension)) return 'script';
+    if (extension === '.go') return 'go';
+    if (extension === '.py') return 'python';
+    return undefined;
+}
 
 export const MAX_CANDIDATE_FILES = 1000;
 export const MAX_CANDIDATE_BYTES = 1_000_000;
@@ -35,7 +47,7 @@ export async function readCandidateText(filePath: string): Promise<string | unde
 }
 
 export function isAllowedFile(filePath: string): boolean {
-    return SCRIPT_EXTENSIONS.has(path.extname(filePath));
+    return languageOf(filePath) !== undefined;
 }
 
 export interface CollectCandidateFilesResult {
