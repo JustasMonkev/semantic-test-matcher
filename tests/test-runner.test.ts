@@ -190,6 +190,9 @@ describe('test command detection', () => {
         assert.equal(await detectTestCommand(root, ['pkg/a_test.go', 'pkg/b_test.go']), 'go test');
         assert.equal(await detectTestCommand(root, ['tests/test_a.py']), 'python -m pytest');
         assert.equal(await detectTestCommand(root, ['tests/a.test.ts']), 'npx vitest run');
+        assert.equal(await detectTestCommand(root, ['pkg/a_test.go', 'tests/test_a.py']), undefined);
+        assert.equal(await detectTestCommand(root, ['pkg/a_test.go', 'tests/a.test.ts']), undefined);
+        assert.equal(await detectTestCommand(root, ['tests/test_a.py', 'tests/a.test.ts']), undefined);
         await fs.rm(path.join(root, 'go.mod'));
         await fs.rm(path.join(root, 'conftest.py'));
         assert.equal(await detectTestCommand(root, ['pkg/a_test.go']), undefined);

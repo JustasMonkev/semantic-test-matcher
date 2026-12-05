@@ -4,7 +4,7 @@ import path from 'node:path';
 import { parse } from 'acorn';
 import { languageOf } from '../utils/files.ts';
 import { isPathInside, normalizePathSeparators } from '../utils/paths.ts';
-import { pythonImportStatements } from './language-syntax.ts';
+import { declarationSyntaxOf, pythonImportStatements } from './language-syntax.ts';
 
 const maxFiles = 1_000;
 const maxFileBytes = 128 * 1024;
@@ -26,11 +26,12 @@ export function supportsImportWitnesses(file: string): boolean {
 
 // Reuse candidate contents already read for ranking. Cache admission affects only I/O:
 // uncached modules go through the same bounded search, in candidate order.
-export function candidateModuleCache() {
+export function candidateModuleCache(changes: readonly string[]) {
+    const languages = new Set(changes.filter(readsImports).map(languageOf));
     const texts = new Map<string, string>();
     let bytesLeft = maxTotalBytes;
     function remember(file: string, text: string) {
-        if (!readsImports(file)) return;
+        if (!readsImports(file) || !languages.has(languageOf(file))) return;
         const bytes = Buffer.byteLength(text);
         if (bytes <= Math.min(bytesLeft, maxFileBytes)) {
             texts.set(file, text);
@@ -77,9 +78,14 @@ function pythonModules(text: string): string[] {
 function pythonModulePaths(cwd: string, file: string, module: string): string[] {
     const dotted = module.replace(/^\.+/, '');
     const dots = module.length - dotted.length;
-    const bases = dots
-        ? [path.resolve(path.dirname(file), ...Array<string>(dots - 1).fill('..'))]
-        : [cwd, path.join(cwd, 'src')];
+    let bases: string[];
+    if (dots) {
+        const dir = path.relative(cwd, path.dirname(file));
+        if (dots - 1 > (dir ? dir.split(path.sep).length : 0)) return [];
+        bases = [path.resolve(path.dirname(file), ...Array<string>(dots - 1).fill('..'))];
+    } else {
+        bases = [cwd, path.join(cwd, 'src')];
+    }
     const parts = dotted ? dotted.split('.') : [];
     return bases.flatMap(base => parts.length
         ? [path.join(base, ...parts, '__init__.py'), `${path.join(base, ...parts)}.py`]
@@ -116,16 +122,16 @@ export async function findImportWitnesses(
         return verified.get(file);
     }
     async function pythonImports(file: string, text: string) {
-        const links: string[] = [];
+        const links = new Set<string>();
         for (const module of pythonModules(text)) {
             for (const option of pythonModulePaths(cwd, file, module)) {
                 if (await isRegular(option)) {
-                    links.push(option);
+                    links.add(option);
                     break;
                 }
             }
         }
-        return links;
+        return [...links];
     }
     async function moduleText(file: string) {
         const limit = Math.min(bytesLeft, maxFileBytes);
@@ -181,10 +187,13 @@ export async function findImportWitnesses(
     }
 
     for (const candidate of candidates) {
-        if (!targetLanguages.has(languageOf(candidate))) continue;
+        const language = languageOf(candidate);
+        if (!targetLanguages.has(language)) continue;
         const file = path.resolve(cwd, candidate);
-        if (file.endsWith('_test.go')) {
+        if (language === 'go') {
+            if (!declarationSyntaxOf(candidate)?.testFileName.test(normalizePathSeparators(path.relative(cwd, file)))) continue;
             for (const target of targets) {
+                if (--edgesLeft < 0) return witnesses;
                 if (target !== file && target.endsWith('.go') && path.dirname(target) === path.dirname(file)) await record(candidate, target);
             }
             continue;

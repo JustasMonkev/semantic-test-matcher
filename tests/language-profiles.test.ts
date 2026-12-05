@@ -22,12 +22,18 @@ describe('Go profiles', () => {
             'func BenchmarkParse(b *testing.B) {}',
             'func ExampleParse() {}',
             'func Testify() {}',
+            'func (s *AuthSuite) TestLogin() {',
+            '\ts.T().Run("rejects expired token", func(t *testing.T) {})',
+            '}',
         ].join('\n'));
 
         assert.equal(test.kind, 'test');
         assert.equal(isTestLike(test), true);
-        assert.deepEqual(test.testTitles, ['TestParseConfig', 'rejects empty input', 'BenchmarkParse', 'ExampleParse']);
+        assert.deepEqual(test.testTitles, [
+            'TestParseConfig', 'rejects empty input', 'BenchmarkParse', 'ExampleParse', 'TestLogin', 'rejects expired token',
+        ]);
         assert.deepEqual(test.stemTokens, ['parser']);
+        assert.deepEqual(test.basenameTokens, ['parser']);
     });
 
     it('collects capitalised top-level declarations and import paths from a Go source file', () => {
@@ -35,6 +41,8 @@ describe('Go profiles', () => {
             'package parser',
             '',
             'import (',
+            '\t// see "commented/line/path"',
+            '\t/* "commented/block/path" */',
             '\t"strings"',
             '\tyaml "gopkg.in/yaml/v3"',
             ')',
@@ -62,8 +70,25 @@ describe('Go profiles', () => {
 
         assert.deepEqual(source.exports, ['default', 'indent', 'defaultindent', 'config', 'validate', 'parse', 'parseconfig', 'server', 'testserver']);
         assert.ok(source.pathFamilyTokens.includes('gopkg/in/yaml'));
-        assert.ok(!source.pathFamilyTokens.some((token) => token.endsWith('/go')));
+        assert.ok(!source.pathFamilyTokens.some((token) => token.endsWith('/go') || token.includes('commented')));
+        assert.deepEqual(source.basenameTokens, ['parser']);
         assert.equal(isTestLikeSource(source.relativePath, 'func TestServer(t *testing.T) {}'), false);
+    });
+
+    it('handles single-line Go declaration parens without swallowing later types and excludes .go from basenameTokens', () => {
+        const source = profile('main.go', [
+            'package main',
+            'var ()',
+            'const (DefaultPort = 8080)',
+            'type Server struct {',
+            '\tAddr string',
+            '}',
+            'func StartServer() {}',
+        ].join('\n'));
+
+        assert.deepEqual(source.exports, ['default', 'port', 'defaultport', 'server', 'start', 'startserver']);
+        assert.deepEqual(source.basenameTokens, []);
+        assert.deepEqual(profile('invoice_test.go', '').basenameTokens, ['invoice']);
     });
 });
 
@@ -123,9 +148,21 @@ describe('Python profiles', () => {
         assert.ok(source.pathFamilyTokens.includes('werkzeug/routing'));
         assert.ok(source.pathFamilyTokens.includes('os/path'));
         assert.ok(!source.pathFamilyTokens.includes('app/py'));
+        assert.deepEqual(source.basenameTokens, ['app']);
         assert.ok(source.contentTokens.includes('werkzeug'));
         assert.deepEqual(source.testTitles, []);
         assert.equal(isTestLike(source), false);
+    });
+
+    it('handles escaped quotes inside Python triple-quoted strings', () => {
+        const source = profile('src/docs.py', [
+            '"""Use \\""" for docs."""',
+            "'''And \\''' here.'''",
+            'def after_escape():',
+            '    pass',
+        ].join('\n'));
+
+        assert.deepEqual(source.exports, ['after', 'escape', 'afterescape']);
     });
 });
 

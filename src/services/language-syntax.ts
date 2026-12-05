@@ -1,4 +1,4 @@
-import { languageOf, type Language } from '../utils/files.ts';
+import { languageOf } from '../utils/files.ts';
 
 interface DeclarationSyntax {
     testFileName: RegExp;
@@ -19,12 +19,12 @@ function captured(match: RegExpMatchArray): string[] {
 }
 
 const GO_LITERALS = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|`[^`]*`?|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?/g;
-const GO_TEST_TITLE = /^func[ \t]+((?:Test|Benchmark|Fuzz|Example)(?![a-z])\w*)[ \t]*\(|\b\w+\.Run\(\s*(?:"((?:\\.|[^"\\\n])+)"|`([^`]+)`)/gm;
-const GO_EXPORTED = /^(?:func[ \t]+(?:\([^)\n]*\)[ \t]*)?([A-Z]\w*)|(?:type|var|const)[ \t]+([A-Z]\w*)|(?:type|var|const)[ \t]*\(([\s\S]*?)(?:^\)|(?![\s\S])))/gm;
+const GO_TEST_TITLE = /^func[ \t]+(?:\([^)\n]*\)[ \t]*)?((?:Test|Benchmark|Fuzz|Example)(?![a-z])\w*)[ \t]*\(|(?:\b\w+|\))\.Run\(\s*(?:"((?:\\.|[^"\\\n])+)"|`([^`]+)`)/gm;
+const GO_EXPORTED = /^(?:func[ \t]+(?:\([^)\n]*\)[ \t]*)?([A-Z]\w*)|(?:type|var|const)(?:(?:[ \t]+|[ \t]*\([ \t]*)([A-Z]\w*)|[ \t]*\([ \t]*\r?\n([\s\S]*?)(?:^\)|(?![\s\S]))))/gm;
 const GO_GROUPED_EXPORTED = /^\t([A-Z]\w*)/gm;
 const GO_IMPORT = /^import[ \t]*(?:\([^)]*\)?|[^\n]*)/gm;
 
-const PYTHON_LITERALS = /#[^\n]*|'''[\s\S]*?(?:'''|$)|"""[\s\S]*?(?:"""|$)|'(?:\\.|[^'\\\n])*'?|"(?:\\.|[^"\\\n])*"?/g;
+const PYTHON_LITERALS = /#[^\n]*|'''(?:\\[\s\S]|[^\\])*?(?:'''|$)|"""(?:\\[\s\S]|[^\\])*?(?:"""|$)|'(?:\\.|[^'\\\n])*'?|"(?:\\.|[^"\\\n])*"?/g;
 const PYTHON_TEST_TITLE = /^[ \t]*(?:(?:async[ \t]+)?def[ \t]+(test\w*)|class[ \t]+(Test\w*))/gm;
 const PYTHON_PUBLIC = /^(?:(?:async[ \t]+)?def|class)[ \t]+([A-Za-z]\w*)/gm;
 const PYTHON_IMPORT = /^[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import[ \t]+(\([^)]*\)?|[^\n]*)|import[ \t]+([^\n]+))/gm;
@@ -41,7 +41,7 @@ const GO: DeclarationSyntax = {
         : Array.from(match[3].matchAll(GO_GROUPED_EXPORTED)).flatMap(captured)),
     importedNameLists: () => [],
     importedPaths: (code, text) => Array.from(code.matchAll(GO_IMPORT)).flatMap((match) =>
-        Array.from(text.slice(match.index, match.index + match[0].length).matchAll(/"([^"\n]+)"/g)).flatMap(captured)),
+        Array.from(text.slice(match.index, match.index + match[0].length).matchAll(/\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"([^"\n]+)"/g)).flatMap(captured)),
 };
 
 const PYTHON: DeclarationSyntax = {
@@ -56,12 +56,11 @@ const PYTHON: DeclarationSyntax = {
         : match[3].split(',').map((entry) => entry.trim().split(/\s+/)[0])),
 };
 
-const DECLARATION_SYNTAX: Partial<Record<Language, DeclarationSyntax>> = { go: GO, python: PYTHON };
-
 export function pythonImportStatements(text: string) {
     return PYTHON.maskNonCode(text).matchAll(PYTHON_IMPORT);
 }
 
 export function declarationSyntaxOf(filePath: string): DeclarationSyntax | undefined {
-    return DECLARATION_SYNTAX[languageOf(filePath) ?? 'script'];
+    const language = languageOf(filePath);
+    return language === 'go' ? GO : language === 'python' ? PYTHON : undefined;
 }

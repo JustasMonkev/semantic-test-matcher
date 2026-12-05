@@ -262,14 +262,6 @@ function collectScriptTestTitles(text: string, filePath: string): string[] {
     return titles.map(({ title }) => title);
 }
 
-function collectTestTitles(text: string, filePath: string): string[] {
-    const syntax = declarationSyntaxOf(filePath);
-    const titles = !syntax
-        ? collectScriptTestTitles(text, filePath)
-        : hasTestFileName(filePath) ? syntax.testTitles(syntax.maskNonCode(text), text) : [];
-    return uniqueTokens(titles.map((title) => title.slice(0, MAX_TITLE_LENGTH)));
-}
-
 function collectStemTokens(basename: string): string[] {
     const stem = basename
         .replace(/\.[^.]+$/u, '')
@@ -351,8 +343,8 @@ function pathFamilies(segments: string[]): string[] {
     return uniqueTokens(families);
 }
 
-function collectPathFamilyTokens(relativePath: string, importedPaths: string[]): string[] {
-    const paths = [declarationSyntaxOf(relativePath) ? relativePath.replace(/\.\w+$/, '') : relativePath, ...importedPaths];
+function collectPathFamilyTokens(identityPath: string, importedPaths: string[]): string[] {
+    const paths = [identityPath, ...importedPaths];
     return uniqueTokens(paths.flatMap((value) => pathFamilies(pathSegments(value)))).slice(0, MAX_PATH_FAMILY_TOKENS);
 }
 
@@ -464,6 +456,7 @@ function collectDeclarations(relativePath: string, text: string) {
             exports: collectExportedSymbols(text),
             imports: collectImportedSymbols(text),
             importedPaths: collectImportedPaths(text),
+            rawTestTitles: collectScriptTestTitles(text, relativePath),
         };
     }
     const code = syntax.maskNonCode(text);
@@ -472,6 +465,7 @@ function collectDeclarations(relativePath: string, text: string) {
         exports: uniqueTokens(syntax.exportedNames(code).flatMap(identifierTokens)),
         imports: uniqueTokens(syntax.importedNameLists(code).flatMap(originalNamesInBraceList)),
         importedPaths: syntax.importedPaths(code, text),
+        rawTestTitles: hasTestFileName(relativePath) ? syntax.testTitles(code, text) : [],
     };
 }
 
@@ -528,7 +522,7 @@ function hasTestFileName(relativePath: string): boolean {
 
 export function isTestLikeSource(relativePath: string, text: string): boolean {
     return hasTestFileName(relativePath)
-        || (determineKind(relativePath) !== 'fixture' && collectTestTitles(text, relativePath).length > 0);
+        || (!declarationSyntaxOf(relativePath) && determineKind(relativePath) !== 'fixture' && collectScriptTestTitles(text, relativePath).length > 0);
 }
 
 export function isTestLike(profile: DocumentProfile): boolean {
@@ -545,15 +539,16 @@ export function buildDocumentProfile(
     const absolutePath = path.resolve(cwd, filePath);
     const relativePath = normalizePathSeparators(path.relative(cwd, absolutePath));
     const basename = path.basename(absolutePath);
-    const basenameTokens = tokenizeText(basename);
+    const identityPath = declarationSyntaxOf(relativePath) ? relativePath.replace(/\.\w+$/, '') : relativePath;
+    const basenameTokens = tokenizeText(path.basename(identityPath));
     const stemTokens = collectStemTokens(basename);
-    const { code, exports, imports, importedPaths } = collectDeclarations(relativePath, text);
-    const pathFamilyTokens = collectPathFamilyTokens(relativePath, importedPaths);
+    const { code, exports, imports, importedPaths, rawTestTitles } = collectDeclarations(relativePath, text);
+    const pathFamilyTokens = collectPathFamilyTokens(identityPath, importedPaths);
     const changedLines = collectChangedLines(diffText, relativePath, cwd, diffRoot);
     const hasChangedLines = changedLines.added.length > 0 || changedLines.removed.length > 0;
     const changeTokens = hasChangedLines ? collectChangeTokens(changedLines) : [];
     const changePhraseTokens = hasChangedLines ? collectChangePhraseTokens(changedLines, relativePath) : [];
-    const testTitles = collectTestTitles(text, relativePath);
+    const testTitles = uniqueTokens(rawTestTitles.map((title) => title.slice(0, MAX_TITLE_LENGTH)));
     const testNames = uniqueTokens(testTitles.flatMap(identifierTokens));
     const commandTokens = collectCommandTokens(text);
     const optionTokens = collectOptionTokens(text);

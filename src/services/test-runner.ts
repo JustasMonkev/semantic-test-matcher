@@ -88,10 +88,9 @@ async function hasAnyFile(cwd: string, names: string[]): Promise<boolean> {
 
 export async function detectTestCommand(cwd: string, files: readonly string[] = []): Promise<string | undefined> {
     const languages = new Set(files.map(languageOf));
-    if (languages.size === 1 && languages.has('go')) {
-        return await hasAnyFile(cwd, ['go.mod']) ? 'go test' : undefined;
-    }
-    if (languages.size === 1 && languages.has('python')) {
+    if (languages.has('go') || languages.has('python')) {
+        if (languages.size > 1) return undefined;
+        if (languages.has('go')) return await hasAnyFile(cwd, ['go.mod']) ? 'go test' : undefined;
         return await hasAnyFile(cwd, PYTEST_MARKERS) ? 'python -m pytest' : undefined;
     }
     const manifest = await readPackageManifest(cwd);

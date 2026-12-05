@@ -122,7 +122,7 @@ async function runMatch(files: string[], options: MatchOptions, rootOptions: Roo
         changes.isAutomatic ? (file) => isRunnableCandidate(file, cwd) : undefined
     );
     const adaptive = config.match.selectionPolicy === 'adaptive' || config.match.selectionPolicy === 'representative';
-    const modules = adaptive && changes.paths.some(supportsImportWitnesses) ? candidateModuleCache() : undefined;
+    const modules = adaptive && changes.paths.some(supportsImportWitnesses) ? candidateModuleCache(changes.paths) : undefined;
     const candidates = await loadCandidates(candidateScan.files, cwd, modules?.remember);
     const jobs = await prepareChangeJobs(changes, candidates, cwd);
     const witnesses = modules

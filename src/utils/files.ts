@@ -20,16 +20,14 @@ const SKIPPED_DIRECTORIES = new Set([
     '__pycache__',
 ]);
 
-export type Language = 'script' | 'go' | 'python';
+const SCRIPT_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.mts', '.cjs', '.cts']);
 
-const LANGUAGE_BY_EXTENSION = new Map<string, Language>([
-    ...['.ts', '.tsx', '.js', '.jsx', '.mjs', '.mts', '.cjs', '.cts'].map((extension) => [extension, 'script'] as const),
-    ['.go', 'go'],
-    ['.py', 'python'],
-]);
-
-export function languageOf(filePath: string): Language | undefined {
-    return LANGUAGE_BY_EXTENSION.get(path.extname(filePath));
+export function languageOf(filePath: string): 'script' | 'go' | 'python' | undefined {
+    const extension = path.extname(filePath);
+    if (SCRIPT_EXTENSIONS.has(extension)) return 'script';
+    if (extension === '.go') return 'go';
+    if (extension === '.py') return 'python';
+    return undefined;
 }
 
 export const MAX_CANDIDATE_FILES = 1000;
