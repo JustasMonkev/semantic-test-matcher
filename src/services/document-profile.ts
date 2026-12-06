@@ -431,34 +431,64 @@ function isUsefulChangeToken(token: string): boolean {
     return Boolean(canonicalToken && !GENERIC_CHANGE_TOKENS.has(canonicalToken));
 }
 
-function stripPythonLineComment(line: string): string {
-    let quote = '';
+const HUNK_NEW_START = /^@@ -\d+(?:,\d+)? \+(\d+)/;
+
+type DiffSide = '+' | '-';
+
+function scanPythonLine(line: string, openQuote: string): { code: string; openQuote: string } {
+    let quote = openQuote;
     for (let index = 0; index < line.length; index += 1) {
         const character = line[index];
         if (quote) {
             if (character === '\\') {
                 index += 1;
-            } else if (character === quote) {
+            } else if (line.startsWith(quote, index)) {
+                index += quote.length - 1;
                 quote = '';
             }
         } else if (character === '\'' || character === '"') {
-            quote = character;
+            quote = line.startsWith(character.repeat(3), index) ? character.repeat(3) : character;
+            index += quote.length - 1;
         } else if (character === '#') {
-            return line.slice(0, index);
+            return { code: line.slice(0, index), openQuote: '' };
         }
     }
-    return line;
+    return { code: line, openQuote: quote.length === 3 ? quote : '' };
+}
+
+function stripPythonDiffComments(changedLines: ChangedLines, text: string): ChangedLines {
+    const openQuoteAtLine: string[] = [];
+    let openQuote = '';
+    for (const line of text.split(/\r?\n/)) {
+        openQuoteAtLine.push(openQuote);
+        openQuote = scanPythonLine(line, openQuote).openQuote;
+    }
+    const stripped: Record<DiffSide, Map<string, string[]>> = { '+': new Map(), '-': new Map() };
+    const state: Record<DiffSide, string> = { '+': '', '-': '' };
+    for (const line of changedLines.hunks) {
+        const newStart = HUNK_NEW_START.exec(line);
+        if (newStart) {
+            state['+'] = state['-'] = openQuoteAtLine[Number(newStart[1]) - 1] ?? '';
+            continue;
+        }
+        const marker = line[0];
+        const sides: DiffSide[] = marker === ' ' ? ['+', '-'] : marker === '+' || marker === '-' ? [marker] : [];
+        for (const side of sides) {
+            const scanned = scanPythonLine(line.slice(1), state[side]);
+            state[side] = scanned.openQuote;
+            if (marker === side) {
+                stripped[side].set(line.slice(1), [...(stripped[side].get(line.slice(1)) ?? []), scanned.code]);
+            }
+        }
+    }
+    const strip = (lines: string[], side: DiffSide) => lines.map((line) => stripped[side].get(line)?.shift() ?? line);
+    return { added: strip(changedLines.added, '+'), removed: strip(changedLines.removed, '-'), hunks: changedLines.hunks };
 }
 
 function collectPythonChangeTokens(changedLines: ChangedLines, tokensOf: (lines: string[]) => string[], limit: number): string[] {
-    const stripped: ChangedLines = {
-        added: changedLines.added.map(stripPythonLineComment),
-        removed: changedLines.removed.map(stripPythonLineComment),
-        hunks: changedLines.hunks,
-    };
     return uniqueTokens([
-        ...tokensWhoseCountChanged(stripped, tokensOf),
-        ...tokensOf([...stripped.added, ...stripped.removed]),
+        ...tokensWhoseCountChanged(changedLines, tokensOf),
+        ...tokensOf([...changedLines.added, ...changedLines.removed]),
     ]).slice(0, limit);
 }
 
@@ -624,8 +654,9 @@ export function buildDocumentProfile(
     const pathFamilyTokens = collectPathFamilyTokens(identityPath, importedPaths);
     const changedLines = collectChangedLines(diffText, relativePath, cwd, diffRoot);
     const hasChangedLines = changedLines.added.length > 0 || changedLines.removed.length > 0;
-    const changeTokens = hasChangedLines ? collectChangeTokens(changedLines, isPython) : [];
-    const changePhraseTokens = hasChangedLines ? collectChangePhraseTokens(changedLines, relativePath, isPython) : [];
+    const changeLines = isPython && hasChangedLines ? stripPythonDiffComments(changedLines, text) : changedLines;
+    const changeTokens = hasChangedLines ? collectChangeTokens(changeLines, isPython) : [];
+    const changePhraseTokens = hasChangedLines ? collectChangePhraseTokens(changeLines, relativePath, isPython) : [];
     const testTitles = uniqueTokens(rawTestTitles.map((title) => title.slice(0, MAX_TITLE_LENGTH)));
     const testNames = uniqueTokens(testTitles.flatMap((title) => identifierTokens(title, isPython)));
     const commandTokens = collectCommandTokens(text);

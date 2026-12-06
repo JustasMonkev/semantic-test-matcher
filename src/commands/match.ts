@@ -325,7 +325,8 @@ function buildChangeReport(
         isRepresentative ? undefined : topK,
         isRepresentative ? 'adaptive' : selectionPolicy,
         ranker,
-        witnesses
+        witnesses,
+        job.source.file
     );
 
     return {

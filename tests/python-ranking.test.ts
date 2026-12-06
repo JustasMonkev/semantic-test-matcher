@@ -30,7 +30,7 @@ function scoredCandidate(file: string, structuralScore: number): MatchCandidate 
 }
 
 describe('Python adaptive selection', () => {
-    it('retains behavioral neighbors below 0.2 when a single name twin clears the floor', () => {
+    it('retains behavioral neighbors below 0.2 when a single name twin clears the floor, even beside other languages', () => {
         const matches = [
             scoredCandidate('tests/test_dependencies_utils.py', 0.26),
             scoredCandidate('tests/test_union_form_normalization.py', 0.13),
@@ -38,8 +38,9 @@ describe('Python adaptive selection', () => {
             scoredCandidate('tests/test_file_nullable.py', 0.11),
             scoredCandidate('tests/test_unrelated_alpha.py', 0.03),
             scoredCandidate('tests/test_unrelated_beta.py', 0.01),
+            scoredCandidate('web/app.test.ts', 0),
         ];
-        const selection = selectMatches(matches, undefined, 'adaptive', 'heuristics');
+        const selection = selectMatches(matches, undefined, 'adaptive', 'heuristics', undefined, 'fastapi/dependencies/utils.py');
         assert.deepEqual(selection.results.map((entry) => entry.file), [
             'tests/test_dependencies_utils.py',
             'tests/test_union_form_normalization.py',
@@ -56,7 +57,7 @@ describe('Python adaptive selection', () => {
             scoredCandidate('tests/test_cookies.py', 0.02),
             scoredCandidate('tests/test_routing.py', 0.01),
         ];
-        assert.deepEqual(selectMatches(sharp, undefined, 'adaptive', 'heuristics').results.map((entry) => entry.file), [
+        assert.deepEqual(selectMatches(sharp, undefined, 'adaptive', 'heuristics', undefined, 'scripts/release.py').results.map((entry) => entry.file), [
             'tests/test_prepare_release.py',
         ]);
 
@@ -65,7 +66,7 @@ describe('Python adaptive selection', () => {
             scoredCandidate('tests/test_beta.py', 0.02),
             scoredCandidate('tests/test_gamma.py', 0.01),
         ];
-        const fallback = selectMatches(weak, undefined, 'adaptive', 'heuristics');
+        const fallback = selectMatches(weak, undefined, 'adaptive', 'heuristics', undefined, 'app/core.py');
         assert.equal(fallback.results.length, weak.length);
         assert.match(fallback.reason ?? '', /all candidates retained/);
     });
@@ -160,6 +161,30 @@ describe('Python ranking and profiling', () => {
             makeCandidate('tests/test_computed_field.py', 'def test_nested_computed_field():\n    return computed_field\n', cwd),
         ]);
         assert.equal(matches[0].file, 'tests/test_computed_field.py');
+    });
+
+    it('keeps hash lines inside a triple-quoted string opened above the hunk', () => {
+        const sourceText = [
+            'TEMPLATE = """',
+            'intro',
+            'body',
+            'more',
+            'text',
+            '# Invoice heading',
+            '"""',
+        ].join('\n');
+        const diff = [
+            '--- app/report.py',
+            '+++ app/report.py',
+            '@@ -5,3 +5,3 @@',
+            ' text',
+            '-# Billing heading',
+            '+# Invoice heading',
+            ' """',
+        ].join('\n');
+        const profile = buildDocumentProfile(`${cwd}/app/report.py`, sourceText, cwd, diff);
+        assert.ok(profile.changeTokens.includes('invoice'));
+        assert.ok(profile.changeTokens.includes('billing'));
     });
 
     it('does not compress Python structural scores by unused CLI interface weight', () => {

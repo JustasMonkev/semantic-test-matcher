@@ -526,7 +526,13 @@ function capSelection(
     };
 }
 
-function selectAdaptive(matches: MatchCandidate[], topK: number | undefined, ranker: Ranker, witnesses?: ReadonlyMap<string, string[]>): SelectionResult {
+function selectAdaptive(
+    matches: MatchCandidate[],
+    topK: number | undefined,
+    ranker: Ranker,
+    witnesses?: ReadonlyMap<string, string[]>,
+    sourceFile?: string
+): SelectionResult {
     if (!matches.length) {
         return capSelection(matches, topK);
     }
@@ -536,7 +542,7 @@ function selectAdaptive(matches: MatchCandidate[], topK: number | undefined, ran
     const strongestModel = matches.reduce((best, match) => Math.max(best, usableModelScore(match) ?? 0), 0);
     const modelUncertain = ranker === 'heuristics' || strongestModel < STRONG_MODEL_SCORE;
 
-    const isPython = matches.every((match) => languageOf(match.file) === 'python');
+    const isPython = sourceFile !== undefined && languageOf(sourceFile) === 'python';
     const minEvidenceScore = isPython ? PYTHON_MIN_EVIDENCE_SCORE : MIN_STRUCTURAL_NEIGHBOR_SCORE;
 
     if (modelUncertain && strongestStructural < minEvidenceScore) {
@@ -579,10 +585,11 @@ export function selectMatches(
     topK: number | undefined,
     policy: Exclude<SelectionPolicy, 'representative'>,
     ranker: Ranker,
-    witnesses?: ReadonlyMap<string, string[]>
+    witnesses?: ReadonlyMap<string, string[]>,
+    sourceFile?: string
 ): SelectionResult {
     if (policy === 'adaptive') {
-        return selectAdaptive(matches, topK, ranker, witnesses);
+        return selectAdaptive(matches, topK, ranker, witnesses, sourceFile);
     }
 
     const limit = topK ?? DEFAULT_CAPPED_SELECTION_SIZE;
