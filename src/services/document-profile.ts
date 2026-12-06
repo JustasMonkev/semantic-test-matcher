@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { interleaveUniqueTokens } from '../utils/arrays.ts';
+import { languageOf } from '../utils/files.ts';
 import { normalizePathSeparators } from '../utils/paths.ts';
 import { canonicalizeToken, splitIntoParts, tokenizeText, uniqueTokens } from './text-utils.ts';
 import { collectNodeSubtestTitles } from './node-subtest-titles.ts';
@@ -73,6 +74,7 @@ const MAX_RARE_ANCHOR_TOKENS = 96;
 const MAX_PATH_FAMILY_TOKENS = 96;
 const MAX_CONTENT_TOKENS = 64;
 const MAX_LATE_CALL_TOKENS = 128;
+const MAX_PYTHON_LATE_TOKENS = 512;
 const MAX_TITLE_LENGTH = 160;
 const MAX_PREVIEW_LENGTH = 160;
 
@@ -112,10 +114,24 @@ function normalizePhrasePart(part: string): string | undefined {
     return isMeaningful ? normalized : undefined;
 }
 
-function phraseTokensOf(value: string): string[] {
+function singularizePythonPhrasePart(part: string): string {
+    if (part.endsWith('ies') && part.length > 4 && part !== 'cookies') {
+        return `${part.slice(0, -3)}y`;
+    }
+    if (/(?:ss|x|z|ch|sh)es$/.test(part) && part.length > 4) {
+        return part.slice(0, -2);
+    }
+    if (part.endsWith('s') && part.length > 3 && !part.endsWith('ss') && !part.endsWith('us') && !part.endsWith('is')) {
+        return part.slice(0, -1);
+    }
+    return part;
+}
+
+function phraseTokensOf(value: string, singularize = false): string[] {
     const parts = splitPhraseParts(value)
         .map(normalizePhrasePart)
-        .filter((part): part is string => part !== undefined);
+        .filter((part): part is string => part !== undefined)
+        .map((part) => singularize ? singularizePythonPhrasePart(part) : part);
 
     const standaloneParts = parts.filter((part) =>
         part.length >= MIN_STANDALONE_PHRASE_PART_LENGTH || SHORT_PHRASE_PARTS_KEPT.has(part)
@@ -129,8 +145,8 @@ function phraseTokensOf(value: string): string[] {
     return uniqueTokens([...standaloneParts, ...joinedWindows]);
 }
 
-function identifierTokens(value: string): string[] {
-    return uniqueTokens([...tokenizeText(value), ...phraseTokensOf(value)]);
+function identifierTokens(value: string, singularize = false): string[] {
+    return uniqueTokens([...tokenizeText(value), ...phraseTokensOf(value, singularize)]);
 }
 
 function collectCaptures(text: string, pattern: RegExp, toTokens: (captured: string) => string[] = tokenizeText): string[] {
@@ -143,12 +159,12 @@ function collectCaptures(text: string, pattern: RegExp, toTokens: (captured: str
     return uniqueTokens(tokens);
 }
 
-function originalNamesInBraceList(list: string): string[] {
+function originalNamesInBraceList(list: string, singularize = false): string[] {
     return list
         .split(',')
         .map((entry) => entry.split(/\s+as\s+/i)[0].trim())
         .filter(Boolean)
-        .flatMap(identifierTokens);
+        .flatMap((entry) => identifierTokens(entry, singularize));
 }
 
 function collectExportedSymbols(text: string): string[] {
@@ -290,31 +306,38 @@ function withoutTemplateExpressions(value: string): string {
     return value.replace(/\$\{[^}]+\}/g, ' ').trim();
 }
 
-function isPhraseWorthyIdentifier(identifier: string): boolean {
+function isPhraseWorthyIdentifier(identifier: string, isPython = false): boolean {
+    if (isPython) {
+        return /[A-Z]/.test(identifier) || /[a-z0-9]_[a-z0-9]/i.test(identifier) || identifier.length >= 12;
+    }
     return /[A-Z]/.test(identifier) || identifier.length >= 12;
 }
 
-function isPhraseWorthyString(value: string): boolean {
+function isPhraseWorthyString(value: string, isPython = false): boolean {
     if (!value || /^internal:/i.test(value)) {
         return false;
+    }
+    if (isPython && /^[A-Za-z0-9_./:-]{3,60}$/.test(value)) {
+        return true;
     }
     return /[A-Z:-]/.test(value) || /(testid|selector|codegen|locator|mcp|config|timeout|browser)/i.test(value);
 }
 
-function collectPhraseTokens(text: string, relativePath: string): string[] {
-    const identifiers = Array.from(text.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g), (match) => match[0])
-        .filter(isPhraseWorthyIdentifier);
+function collectPhraseTokens(text: string, relativePath: string, isPython = false, code = text): string[] {
+    const identifierSource = isPython ? code : text;
+    const identifiers = Array.from(identifierSource.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g), (match) => match[0])
+        .filter((identifier) => isPhraseWorthyIdentifier(identifier, isPython));
     const strings = Array.from(text.matchAll(/['"`]([^'"`\n]{2,240})['"`]/g), (match) => withoutTemplateExpressions(match[1]))
-        .filter(isPhraseWorthyString);
+        .filter((value) => isPhraseWorthyString(value, isPython));
     const values = [path.basename(relativePath), ...identifiers, ...strings];
-    return uniqueTokens(values.flatMap(phraseTokensOf)).slice(0, MAX_PHRASE_TOKENS);
+    return uniqueTokens(values.flatMap((value) => phraseTokensOf(value, isPython))).slice(0, MAX_PHRASE_TOKENS);
 }
 
 function anchorTokensIn(values: string[]): string[] {
     const anchors = values.flatMap((value) =>
         RARE_ANCHOR_PATTERNS.flatMap((pattern) => Array.from(value.matchAll(pattern), (match) => match[0]))
     );
-    return uniqueTokens(anchors.flatMap(identifierTokens)).filter((token) => !GENERIC_ANCHOR_TOKENS.has(token));
+    return uniqueTokens(anchors.flatMap((anchor) => identifierTokens(anchor))).filter((token) => !GENERIC_ANCHOR_TOKENS.has(token));
 }
 
 function collectRareAnchorTokens(text: string, relativePath: string): string[] {
@@ -408,22 +431,89 @@ function isUsefulChangeToken(token: string): boolean {
     return Boolean(canonicalToken && !GENERIC_CHANGE_TOKENS.has(canonicalToken));
 }
 
-function collectChangeTokens(changedLines: ChangedLines): string[] {
-    return tokensWhoseCountChanged(changedLines, (lines) =>
-        collectChangeSignalValues(lines)
-            .flatMap(tokenizeText)
-            .filter(isUsefulChangeToken)
-    ).slice(0, MAX_CHANGE_TOKENS);
+const HUNK_NEW_START = /^@@ -\d+(?:,\d+)? \+(\d+)/;
+
+type DiffSide = '+' | '-';
+
+function scanPythonLine(line: string, openQuote: string): { code: string; openQuote: string } {
+    let quote = openQuote;
+    for (let index = 0; index < line.length; index += 1) {
+        const character = line[index];
+        if (quote) {
+            if (character === '\\') {
+                index += 1;
+            } else if (line.startsWith(quote, index)) {
+                index += quote.length - 1;
+                quote = '';
+            }
+        } else if (character === '\'' || character === '"') {
+            quote = line.startsWith(character.repeat(3), index) ? character.repeat(3) : character;
+            index += quote.length - 1;
+        } else if (character === '#') {
+            return { code: line.slice(0, index), openQuote: '' };
+        }
+    }
+    return { code: line, openQuote: quote.length === 3 ? quote : '' };
 }
 
-function collectChangePhraseTokens(changedLines: ChangedLines, relativePath: string): string[] {
-    return tokensWhoseCountChanged(changedLines, (lines) => {
+function stripPythonDiffComments(changedLines: ChangedLines, text: string): ChangedLines {
+    const openQuoteAtLine: string[] = [];
+    let openQuote = '';
+    for (const line of text.split(/\r?\n/)) {
+        openQuoteAtLine.push(openQuote);
+        openQuote = scanPythonLine(line, openQuote).openQuote;
+    }
+    const stripped: Record<DiffSide, Map<string, string[]>> = { '+': new Map(), '-': new Map() };
+    const state: Record<DiffSide, string> = { '+': '', '-': '' };
+    for (const line of changedLines.hunks) {
+        const newStart = HUNK_NEW_START.exec(line);
+        if (newStart) {
+            state['+'] = state['-'] = openQuoteAtLine[Number(newStart[1]) - 1] ?? '';
+            continue;
+        }
+        const marker = line[0];
+        const sides: DiffSide[] = marker === ' ' ? ['+', '-'] : marker === '+' || marker === '-' ? [marker] : [];
+        for (const side of sides) {
+            const scanned = scanPythonLine(line.slice(1), state[side]);
+            state[side] = scanned.openQuote;
+            if (marker === side) {
+                stripped[side].set(line.slice(1), [...(stripped[side].get(line.slice(1)) ?? []), scanned.code]);
+            }
+        }
+    }
+    const strip = (lines: string[], side: DiffSide) => lines.map((line) => stripped[side].get(line)?.shift() ?? line);
+    return { added: strip(changedLines.added, '+'), removed: strip(changedLines.removed, '-'), hunks: changedLines.hunks };
+}
+
+function collectPythonChangeTokens(changedLines: ChangedLines, tokensOf: (lines: string[]) => string[], limit: number): string[] {
+    return uniqueTokens([
+        ...tokensWhoseCountChanged(changedLines, tokensOf),
+        ...tokensOf([...changedLines.added, ...changedLines.removed]),
+    ]).slice(0, limit);
+}
+
+function collectChangeTokens(changedLines: ChangedLines, isPython = false): string[] {
+    const tokensOf = (lines: string[]) => collectChangeSignalValues(lines)
+        .flatMap(tokenizeText)
+        .filter(isUsefulChangeToken);
+    if (isPython) {
+        return collectPythonChangeTokens(changedLines, tokensOf, MAX_CHANGE_TOKENS);
+    }
+    return tokensWhoseCountChanged(changedLines, tokensOf).slice(0, MAX_CHANGE_TOKENS);
+}
+
+function collectChangePhraseTokens(changedLines: ChangedLines, relativePath: string, isPython = false): string[] {
+    const tokensOf = (lines: string[]) => {
         const values = collectChangeSignalValues(lines);
         return [
-            ...values.flatMap(phraseTokensOf),
+            ...values.flatMap((value) => phraseTokensOf(value, isPython)),
             ...anchorTokensIn([relativePath, path.basename(relativePath), ...values]).slice(0, MAX_RARE_ANCHOR_TOKENS),
         ].filter(isUsefulChangeToken);
-    }).slice(0, MAX_CHANGE_PHRASE_TOKENS);
+    };
+    if (isPython) {
+        return collectPythonChangeTokens(changedLines, tokensOf, MAX_CHANGE_PHRASE_TOKENS);
+    }
+    return tokensWhoseCountChanged(changedLines, tokensOf).slice(0, MAX_CHANGE_PHRASE_TOKENS);
 }
 
 function blankClosedLiteral(literal: string, closingQuote?: string): string {
@@ -448,7 +538,24 @@ function collectLateCallTokens(code: string, keptContentTokens: string[]): strin
         .slice(0, MAX_LATE_CALL_TOKENS);
 }
 
-function collectDeclarations(relativePath: string, text: string) {
+function collectPythonLateTokens(code: string, text: string, allContentTokens: string[], keptContentTokens: string[]): string[] {
+    const alreadyKept = new Set(keptContentTokens);
+    const lateIdentifiers = Array.from(code.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g), (match) => match[0])
+        .filter((identifier) => isPhraseWorthyIdentifier(identifier, true));
+    const literalValues = Array.from(text.matchAll(/['"]([^'"\n]{3,60})['"]/g), (match) => match[1])
+        .filter((value) => /^[A-Za-z0-9_./:-]{3,60}$/.test(value));
+    const tokens = [
+        ...allContentTokens.slice(keptContentTokens.length),
+        ...literalValues.flatMap(tokenizeText),
+        ...lateIdentifiers.flatMap((value) => phraseTokensOf(value, true)),
+        ...literalValues.flatMap((value) => phraseTokensOf(value, true)),
+    ];
+    return uniqueTokens(tokens)
+        .filter((token) => !alreadyKept.has(token))
+        .slice(0, MAX_PYTHON_LATE_TOKENS);
+}
+
+function collectDeclarations(relativePath: string, text: string, isPython: boolean) {
     const syntax = declarationSyntaxOf(relativePath);
     if (!syntax) {
         return {
@@ -462,8 +569,8 @@ function collectDeclarations(relativePath: string, text: string) {
     const code = syntax.maskNonCode(text);
     return {
         code,
-        exports: uniqueTokens(syntax.exportedNames(code).flatMap(identifierTokens)),
-        imports: uniqueTokens(syntax.importedNameLists(code).flatMap(originalNamesInBraceList)),
+        exports: uniqueTokens(syntax.exportedNames(code).flatMap((name) => identifierTokens(name, isPython))),
+        imports: uniqueTokens(syntax.importedNameLists(code).flatMap((list) => originalNamesInBraceList(list, isPython))),
         importedPaths: syntax.importedPaths(code, text),
         rawTestTitles: hasTestFileName(relativePath) ? syntax.testTitles(code, text) : [],
     };
@@ -539,22 +646,31 @@ export function buildDocumentProfile(
     const absolutePath = path.resolve(cwd, filePath);
     const relativePath = normalizePathSeparators(path.relative(cwd, absolutePath));
     const basename = path.basename(absolutePath);
+    const isPython = languageOf(relativePath) === 'python';
     const identityPath = declarationSyntaxOf(relativePath) ? relativePath.replace(/\.\w+$/, '') : relativePath;
     const basenameTokens = tokenizeText(path.basename(identityPath));
     const stemTokens = collectStemTokens(basename);
-    const { code, exports, imports, importedPaths, rawTestTitles } = collectDeclarations(relativePath, text);
+    const { code, exports, imports, importedPaths, rawTestTitles } = collectDeclarations(relativePath, text, isPython);
     const pathFamilyTokens = collectPathFamilyTokens(identityPath, importedPaths);
     const changedLines = collectChangedLines(diffText, relativePath, cwd, diffRoot);
     const hasChangedLines = changedLines.added.length > 0 || changedLines.removed.length > 0;
-    const changeTokens = hasChangedLines ? collectChangeTokens(changedLines) : [];
-    const changePhraseTokens = hasChangedLines ? collectChangePhraseTokens(changedLines, relativePath) : [];
+    const changeLines = isPython && hasChangedLines ? stripPythonDiffComments(changedLines, text) : changedLines;
+    const changeTokens = hasChangedLines ? collectChangeTokens(changeLines, isPython) : [];
+    const changePhraseTokens = hasChangedLines ? collectChangePhraseTokens(changeLines, relativePath, isPython) : [];
     const testTitles = uniqueTokens(rawTestTitles.map((title) => title.slice(0, MAX_TITLE_LENGTH)));
-    const testNames = uniqueTokens(testTitles.flatMap(identifierTokens));
+    const testNames = uniqueTokens(testTitles.flatMap((title) => identifierTokens(title, isPython)));
     const commandTokens = collectCommandTokens(text);
     const optionTokens = collectOptionTokens(text);
     const rareAnchorTokens = collectRareAnchorTokens(text, relativePath);
     const allContentTokens = uniqueTokens(tokenizeText(code));
     const contentTokens = allContentTokens.slice(0, MAX_CONTENT_TOKENS);
+    const basePhraseTokens = collectPhraseTokens(text, relativePath, isPython, code);
+    const phraseTokens = isPython && hasChangedLines
+        ? uniqueTokens([...changePhraseTokens, ...basePhraseTokens]).slice(0, MAX_PHRASE_TOKENS)
+        : basePhraseTokens;
+    const lateCallTokens = isPython
+        ? collectPythonLateTokens(code, text, allContentTokens, contentTokens)
+        : collectLateCallTokens(code, contentTokens);
 
     const changeSemanticTokens = uniqueTokens([...changeTokens, ...changePhraseTokens]).slice(0, MAX_CHANGE_SEMANTIC_TOKENS);
     const semanticTokens = [
@@ -583,7 +699,7 @@ export function buildDocumentProfile(
         basenameTokens,
         stemTokens,
         pathFamilyTokens,
-        phraseTokens: collectPhraseTokens(text, relativePath),
+        phraseTokens,
         rareAnchorTokens,
         changeTokens,
         changePhraseTokens,
@@ -595,7 +711,7 @@ export function buildDocumentProfile(
         commandTokens,
         optionTokens,
         contentTokens,
-        lateCallTokens: collectLateCallTokens(code, contentTokens),
+        lateCallTokens,
         semanticTokens,
         diffExcerpt: changedLines.hunks.join('\n'),
     };
