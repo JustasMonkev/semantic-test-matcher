@@ -159,6 +159,22 @@ describe('match command rankers', () => {
         assert.ok(!(await match()).output.results.some(row => row.explanation));
     });
 
+    it('collects import evidence for Go and Python changes', async () => {
+        await fs.mkdir('pkg');
+        await fs.mkdir('app');
+        await fs.writeFile('pkg/limit.go', 'package pkg\n\nfunc Ceiling(price int) int { return min(price, 100) }\n');
+        await fs.writeFile('tests/order_test.go', 'package tests\n\nfunc TestOrder(t *testing.T) {}\n');
+        await fs.writeFile('pkg/limit_test.go', 'package pkg\n\nfunc TestLarge(t *testing.T) {}\n');
+        await fs.writeFile('app/limit.py', 'def ceiling(price):\n    return min(price, 100)\n');
+        await fs.writeFile('tests/test_order.py', 'from app import limit\n\ndef test_large():\n    pass\n');
+        const chains = async (changed: string) => {
+            const { output } = await runMatchOn(changed, '--candidates', 'pkg', '--ranker', 'heuristics', '--explain');
+            return output.results.filter(row => row.explanation?.importChain).map(row => row.explanation?.importChain);
+        };
+        assert.deepEqual(await chains('pkg/limit.go'), [['pkg/limit_test.go', 'pkg/limit.go']]);
+        assert.deepEqual(await chains('app/limit.py'), [['tests/test_order.py', 'app/limit.py']]);
+    });
+
     it('keeps a changed file given after a candidate option', async () => {
         const { lines } = await runCli('--candidates', 'tests', 'src/price.ts', '--ranker', 'heuristics', '--json');
         // SAFETY: --json makes the command's last log line its serialized result.
@@ -783,6 +799,17 @@ describe('match command rankers', () => {
             assert.ok(run, lines.join('\n'));
             assert.match(run, /^\nRun: npx vitest run tests\/\S+\.test\.ts tests\/\S+\.test\.ts$/);
             assert.ok(!lines.some((line) => line.startsWith('  test file about')), lines.join('\n'));
+        });
+
+        it('suggests go test with package directories for Go tests next to a package.json', async () => {
+            await fs.writeFile('package.json', JSON.stringify({ scripts: { test: 'vitest run' } }));
+            await fs.writeFile('go.mod', 'module example.com/shop\n');
+            await fs.mkdir('pkg', { recursive: true });
+            await fs.writeFile('pkg/limit.go', 'package pkg\n\nfunc Limit() int { return 1 }\n');
+            await fs.writeFile('pkg/limit_test.go', 'package pkg\n\nfunc TestLimit(t *testing.T) { Limit() }\n');
+            const { lines } = await runCli('pkg/limit.go', '--candidates', 'pkg', '--ranker', 'heuristics');
+
+            assert.ok(lines.includes('\nRun: go test ./pkg'), lines.join('\n'));
         });
 
         it('explains a fallback selection in text output', async () => {
